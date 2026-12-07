@@ -70,18 +70,18 @@ The NVFP4 backward continues to use BF16 GEMMs.
 
 | Local `T` | BF16 forward + backward | NVFP4 Mega forward + BF16 backward | NVFP4 delta |
 | ---: | ---: | ---: | ---: |
-| 16 | 0.4579 ms | 0.6190 ms | +35.2% |
-| 32 | 0.4640 ms | 0.6226 ms | +34.2% |
-| 64 | 0.4707 ms | 0.6298 ms | +33.8% |
-| 128 | 0.4817 ms | 0.6376 ms | +32.3% |
-| 256 | 0.4991 ms | 0.6366 ms | +27.5% |
-| 512 | 0.5423 ms | 0.6410 ms | +18.2% |
-| 1,024 | 0.6438 ms | 0.8033 ms | +24.8% |
-| 2,048 | 0.9490 ms | 1.1526 ms | +21.5% |
-| 4,096 | 1.5072 ms | 1.8460 ms | +22.5% |
-| 8,192 | 2.6838 ms | 3.2397 ms | +20.7% |
-| 16,384 | 5.1214 ms | 6.0653 ms | +18.4% |
-| 32,768 | 10.1469 ms | 11.7645 ms | +15.9% |
+| 16 | 0.4570 ms | 0.6133 ms | +34.2% |
+| 32 | 0.4630 ms | 0.6163 ms | +33.1% |
+| 64 | 0.4698 ms | 0.6235 ms | +32.7% |
+| 128 | 0.4814 ms | 0.6282 ms | +30.5% |
+| 256 | 0.4973 ms | 0.6245 ms | +25.6% |
+| 512 | 0.5386 ms | 0.6297 ms | +16.9% |
+| 1,024 | 0.6427 ms | 0.7782 ms | +21.1% |
+| 2,048 | 0.9453 ms | 1.1168 ms | +18.1% |
+| 4,096 | 1.5052 ms | 1.7805 ms | +18.3% |
+| 8,192 | 2.6818 ms | 3.1134 ms | +16.1% |
+| 16,384 | 5.1419 ms | 5.8258 ms | +13.3% |
+| 32,768 | 10.1281 ms | 11.2928 ms | +11.5% |
 
 The rollout comparison measures forward only. NVFP4 weight conversion is
 excluded: W13 uses the inference-only fused-SwiGLU interleaved layout, W2 is
@@ -112,8 +112,8 @@ This full-save breakdown uses four NVIDIA B200 GPUs, expert parallelism of
 four, local `T=4096`, `D=2048`, `F=768`, 128 global experts, top-k 8, CUDA
 graphs, regular-layout prepared weights, and standard NVFP4 scaling
 (`use_four_over_six=False`). The recorded prepared-weight direct measurements
-are 1.5077 ms for BF16 forward + backward and 1.8455 ms for NVFP4 Mega
-forward plus BF16 backward, a 337.8 us or 22.4% NVFP4 regression.
+are 1.5052 ms for BF16 forward + backward and 1.7805 ms for NVFP4 Mega
+forward plus BF16 backward, a 275.3 us or 18.3% NVFP4 regression.
 
 The phase measurements below are averages from ten profiled CUDA-graph
 replays on rank zero. BF16-to-NVFP4 weight preparation is excluded; weight

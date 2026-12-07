@@ -52,6 +52,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--activation", choices=(*ACTIVATIONS, "all"))
     parser.add_argument("--pipeline", choices=PIPELINES, default="bf16")
     parser.add_argument("--use-four-over-six", action="store_true")
+    parser.add_argument("--prepared-weights", action="store_true")
     parser.add_argument("--mode", choices=("eager", "graph"), default="graph")
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--windows", type=int, default=5)
@@ -87,6 +88,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("SiTU-GLU currently supports BF16 execution only")
     elif args.use_four_over_six:
         parser.error("--use-four-over-six requires an NVFP4 pipeline")
+    if args.prepared_weights and args.pipeline not in NVFP4_PIPELINES:
+        parser.error("--prepared-weights requires an NVFP4 pipeline")
+    if args.prepared_weights and args.fake_ep_size is not None:
+        parser.error("--prepared-weights requires real execution")
     return args
 
 
@@ -174,26 +179,33 @@ def make_inputs(
 
 
 def make_step(
-    context: dist_moe.Context, inputs: tuple[torch.Tensor, ...]
+    context: dist_moe.Context,
+    inputs: tuple[torch.Tensor, ...],
+    weight_operands: tuple[Any, Any] | None = None,
 ) -> Callable[[], torch.Tensor]:
     """Bind one complete forward/backward call without an optimizer.
 
     Args:
         context: Caller-owned context, retained throughout measurement.
         inputs: Fixed-shape operands from ``make_inputs``.
+        weight_operands: Optional prepared W13 and W2 operands. Native BF16
+            inputs remain the gradient owners.
 
     Returns:
         Callable that replaces functional gradients and rewinds the planner
         through backward. No synchronization or cache clearing occurs inside.
     """
     x_TD, ids_TK, scores_TK, w13_EFD, w2_EDF, grad_TD = inputs
+    call_w13, call_w2 = (
+        (w13_EFD, w2_EDF) if weight_operands is None else weight_operands
+    )
 
     def step() -> torch.Tensor:
-        """Execute one training call, including dynamic weight preparation."""
+        """Execute one complete training call."""
         for tensor in (x_TD, scores_TK, w13_EFD, w2_EDF):
             tensor.grad = None
         output_TD = dist_moe.routed_experts(
-            x_TD, ids_TK, scores_TK, w13_EFD, w2_EDF, context
+            x_TD, ids_TK, scores_TK, call_w13, call_w2, context
         )
         output_TD.backward(grad_TD)
         return output_TD
@@ -390,7 +402,11 @@ def main(argv: Sequence[str] | None = None) -> None:
                 "windows": args.windows,
                 "steps_per_window": args.steps_per_window,
                 "profile_steps": args.profile_steps,
-                "weight_preparation": "dynamic, included in training call",
+                "weight_preparation": (
+                    "prepared, outside training call"
+                    if args.prepared_weights
+                    else "dynamic, included in training call"
+                ),
                 "wgrad_dtype": "bfloat16",
                 "routing": "balanced cyclic unique expert IDs, uniform scores",
                 "gpu": props.name,
@@ -410,7 +426,18 @@ def main(argv: Sequence[str] | None = None) -> None:
                 )
                 try:
                     inputs = make_inputs(args, rank, world_size, device)
-                    step = make_step(context, inputs)
+                    weight_operands = None
+                    if args.prepared_weights:
+                        assert config.block_scaled is not None
+                        weight_operands = (
+                            dist_moe.prepare_block_scaled_weight(
+                                inputs[3], config.block_scaled
+                            ),
+                            dist_moe.prepare_block_scaled_weight(
+                                inputs[4], config.block_scaled
+                            ),
+                        )
+                    step = make_step(context, inputs, weight_operands)
                     for _ in range(args.warmup):
                         step()
                     torch.cuda.synchronize()
@@ -469,7 +496,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                             "rank0_kernels": kernel_times,
                         }
                     )
-                    del timed_step, graph, step, inputs
+                    del timed_step, graph, step, weight_operands, inputs
                 finally:
                     context.close()
         finally:

@@ -33,6 +33,8 @@ three supported activations while NVFP4 measures plain SwiGLU. Run NVFP4
 activations in separate processes so each context has an isolated lifecycle.
 Pass `--use-four-over-six` on an NVFP4 command to benchmark adaptive 4/6
 quantization against the default NVFP4 scale rule.
+Pass `--prepared-weights` to prepare regular-layout W13 and W2 operands before
+warmup and reuse them throughout NVFP4 training measurement.
 Balanced cyclic routing uses unique expert IDs and uniform scores. Each layer
 has one activation slot, full-save capacity factor 1.0, device scratch factor
 1.0, no VMM, and BF16 WGRAD. NVFP4's native BF16 weights are quantized in
@@ -42,6 +44,11 @@ excludes optimizer, FSDP, and model/framework overhead. For lifecycle details,
 see
 [BF16 execution](bf16_execution.md) and
 [NVFP4 execution](nvfp4_execution.md).
+
+With `--prepared-weights`, the training call excludes weight preparation but
+retains the weight dequantization required by the BF16 backward. Gradients
+continue to accumulate on the native BF16 source tensors owned by the prepared
+operands.
 
 Ten warmup calls precede compilation-free measurement. Graph mode additionally
 warms a separate stream, captures a complete training call, and requires exact
