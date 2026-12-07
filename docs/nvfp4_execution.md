@@ -245,9 +245,12 @@ pipelines. If it selected full-save, packed X and H1 already occupy the
 activation slot. In both cases, backward decodes the selected packed X into
 BF16 `X_bw` scratch before the existing BF16 W13 WGRAD.
 
-For both decisions, backward reruns SwiGLU and the NVFP4 W2 forward kernel,
-then dequantizes the quantized SwiGLU result as
-`H2_bw = DQ(Q(SwiGLU(H1)))`. The existing BF16 sequence then performs:
+For recompute, backward reruns SwiGLU and the NVFP4 W2 forward kernel. Its
+quantization producer writes both the packed H2 operand consumed by W2 and
+`H2_bw = DQ(Q(SwiGLU(H1)))` from the same register-resident qdata and scale,
+so no separate packed-H2 read/dequantization launch is needed. Full-save
+rebuilds the same exact BF16 Q-DQ value directly from saved H1. The existing
+BF16 sequence then performs:
 
 ```text
 grad_Y, scores, H3

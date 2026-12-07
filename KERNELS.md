@@ -610,11 +610,13 @@ Recompute path:
 │ inputs: h1_for_bwd_bf16, w2_nvfp4, expert_counts,            │
 │         scatter_ptrs                                         │
 │ outputs: h2_nvfp4 = q(SwiGLU(h1_for_bwd_bf16)) [S],          │
+│          h2_q_dq_bf16 [S],                                   │
 │          h3_candidate_bf16 [SYM]                             │
 │                                                              │
 │ part 1: q(SwiGLU(h1_for_bwd_bf16))                           │
 │   inputs: h1_for_bwd_bf16 [HBM], expert_counts               │
-│   outputs: h2_nvfp4 [S; written to HBM]                      │
+│   outputs: h2_nvfp4 [S; written to HBM for the GEMM],        │
+│            h2_q_dq_bf16 [S; decoded from the same registers] │
 │ part 2: NVFP4 W2 GEMM                                        │
 │   inputs: h2_nvfp4 [HBM], w2_nvfp4                           │
 │   outputs: h3_bf16 fragment [registers; not written to HBM]  │
@@ -623,21 +625,12 @@ Recompute path:
 │   outputs: h3_candidate_bf16 [SYM; written to owner HBM]     │
 │ executes: backward recompute only                            │
 └──────────────────────────────┬───────────────────────────────┘
-                               ├───────────────────────────────┐
-                               │                               │
-                               ▼                               │
-┌──────────────────────────────────────────────────────────────┐ │
-│ KERNEL: dq(h2_nvfp4)                                         │ │
-│ inputs: h2_nvfp4 [S]                                         │ │
-│ outputs: h2_q_dq_bf16 [S]                                    │ │
-│ executes: backward recompute only                            │ │
-└──────────────────────────────────────────────────────────────┘ │
-                                                               │ adapter combine barrier
-                                                               ▼
-                                               h3_candidate peer-visible
+                               │ adapter combine barrier
+                               ▼
+                               h3_candidate peer-visible
 
 full-save H2 producer ─────────────────────────┐
-recompute H2 dequant ──────────────────────────┤
+recompute fused H2 side output ────────────────┤
                                                ▼
                                   h2_q_dq_bf16 [S]
 
