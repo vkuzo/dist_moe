@@ -13,7 +13,9 @@ Changes from original repo, at a high level:
 6. torchtitan RL integration (not landed, and not in this repo) showed small RL runs working as expected
 
 At a high level the kernel changes here are:
-A. add fast dequant kernels (to implement the basic recipe), these are standalone
+A. add fast dequantization support to implement the basic recipe; weight and
+   gathered-X dequantization use standalone kernels, while recompute H2 Q-DQ
+   is emitted by the fused SwiGLU/W2 producer
 B. add four-over-six support to all existing kernels that need it (no new kernels for this feature)
 
 ## Agent note below
@@ -68,18 +70,18 @@ The NVFP4 backward continues to use BF16 GEMMs.
 
 | Local `T` | BF16 forward + backward | NVFP4 Mega forward + BF16 backward | NVFP4 delta |
 | ---: | ---: | ---: | ---: |
-| 16 | 0.4579 ms | 0.6190 ms | +35.2% |
-| 32 | 0.4640 ms | 0.6226 ms | +34.2% |
-| 64 | 0.4707 ms | 0.6298 ms | +33.8% |
-| 128 | 0.4817 ms | 0.6376 ms | +32.3% |
-| 256 | 0.4991 ms | 0.6366 ms | +27.5% |
-| 512 | 0.5423 ms | 0.6410 ms | +18.2% |
-| 1,024 | 0.6438 ms | 0.8033 ms | +24.8% |
-| 2,048 | 0.9490 ms | 1.1526 ms | +21.5% |
-| 4,096 | 1.5072 ms | 1.8460 ms | +22.5% |
-| 8,192 | 2.6838 ms | 3.2397 ms | +20.7% |
-| 16,384 | 5.1214 ms | 6.0653 ms | +18.4% |
-| 32,768 | 10.1469 ms | 11.7645 ms | +15.9% |
+| 16 | 0.4570 ms | 0.6133 ms | +34.2% |
+| 32 | 0.4630 ms | 0.6163 ms | +33.1% |
+| 64 | 0.4698 ms | 0.6235 ms | +32.7% |
+| 128 | 0.4814 ms | 0.6282 ms | +30.5% |
+| 256 | 0.4973 ms | 0.6245 ms | +25.6% |
+| 512 | 0.5386 ms | 0.6297 ms | +16.9% |
+| 1,024 | 0.6427 ms | 0.7782 ms | +21.1% |
+| 2,048 | 0.9453 ms | 1.1168 ms | +18.1% |
+| 4,096 | 1.5052 ms | 1.7805 ms | +18.3% |
+| 8,192 | 2.6818 ms | 3.1134 ms | +16.1% |
+| 16,384 | 5.1419 ms | 5.8258 ms | +13.3% |
+| 32,768 | 10.1281 ms | 11.2928 ms | +11.5% |
 
 The rollout comparison measures forward only. NVFP4 weight conversion is
 excluded: W13 uses the inference-only fused-SwiGLU interleaved layout, W2 is
@@ -100,25 +102,26 @@ also prepared ahead of time, and both prepared operands are reused.
 | 16,384 | 1.7119 ms | 1.6080 ms | -6.1% |
 | 32,768 | 3.3591 ms | 3.5274 ms | +5.0% |
 
-The rollout measurements are unchanged because the latest optimization only
-changes the full-save training path.
+The rollout measurements are unchanged because H2 Q-DQ is only materialized
+for the BF16 backward. The material performance change described below is in
+recompute training; inference and full-save numerics are unchanged.
 
 ## Four-GPU T=4,096 Mega Training Breakdown
 
 This full-save breakdown uses four NVIDIA B200 GPUs, expert parallelism of
 four, local `T=4096`, `D=2048`, `F=768`, 128 global experts, top-k 8, CUDA
 graphs, regular-layout prepared weights, and standard NVFP4 scaling
-(`use_four_over_six=False`). The direct measurements from this profiling run
-are 1.5077 ms for BF16 forward + backward and 1.8455 ms for NVFP4 Mega forward
-plus BF16 backward, a 337.8 us or 22.4% NVFP4 regression.
+(`use_four_over_six=False`). The recorded prepared-weight direct measurements
+are 1.5052 ms for BF16 forward + backward and 1.7805 ms for NVFP4 Mega
+forward plus BF16 backward, a 275.3 us or 18.3% NVFP4 regression.
 
 The phase measurements below are averages from ten profiled CUDA-graph
-replays on rank zero. Prepared weights are passed directly, so weight
-quantization is absent; weight dequantization required by the BF16 backward
-GEMMs remains included. Every CUDA kernel is assigned to one phase and totals
-use the unrounded measurements. These summed kernel times differ slightly
-from maximum-rank end-to-end medians because they exclude GPU gaps and use one
-rank rather than the maximum across ranks.
+replays on rank zero. BF16-to-NVFP4 weight preparation is excluded; weight
+dequantization required by the BF16 backward GEMMs remains included. Every
+CUDA kernel is assigned to one phase and totals use the unrounded
+measurements. These summed kernel times differ slightly from maximum-rank
+end-to-end medians because they exclude GPU gaps and use one rank rather than
+the maximum across ranks.
 
 ### Forward, excluding weight preparation
 
@@ -141,20 +144,41 @@ slower in summed rank-zero kernel time.
 
 | Step | BF16 | NVFP4 Mega |
 | --- | ---: | ---: |
-| Planning/recompute scaffolding | 26.0 us | 30.7 us |
-| Reconstruct H2 | 50.8 us | 59.6 us |
-| Predicated-off NVFP4 H2 dequant | - | 70.7 us |
-| Gradient routing/scaling | 53.2 us | 58.1 us |
-| Weight dequant for BF16 GEMMs | - | 100.3 us |
-| All DGRAD/WGRAD kernels + output clears | 791.4 us | 792.3 us |
-| Score gradient | 33.7 us | 34.0 us |
-| **Total** | **955.0 us** | **1145.6 us** |
+| Planning/recompute scaffolding | 25.8 us | 29.6 us |
+| Reconstruct H2 | 50.7 us | 59.2 us |
+| Gradient routing/scaling | 53.2 us | 57.2 us |
+| Weight dequant for BF16 GEMMs | - | 96.7 us |
+| All DGRAD/WGRAD kernels + output clears | 789.6 us | 798.9 us |
+| Score gradient | 34.1 us | 34.0 us |
+| **Total** | **953.4 us** | **1075.5 us** |
 
-NVFP4 backward is 190.6 us slower in summed rank-zero kernel time. The
-predicated-off H2 dequant is a graph-stable recompute-path launch. Full-save
-is active for this measurement, so its programs exit after checking the
-device predicate without dequantizing H2, but launching the capacity-sized
-grid still costs 70.7 us.
+Current NVFP4 backward is 122.2 us, or 12.8%, slower in summed rank-zero
+kernel time. There is no standalone H2 dequantization launch. In recompute,
+the SwiGLU/W2 producer writes packed H2 for the unchanged NVFP4 W2 GEMM and
+decodes the same register-resident qdata and E4M3 scale into BF16 H2 for
+backward. Full-save uses its existing direct BF16 Q-DQ producer.
+
+### Recompute H2 Q-DQ fusion performance
+
+The recompute SwiGLU/W2 producer now decodes the exact register-resident
+qdata and E4M3 scale into BF16 H2 while preserving the packed H2 operand for
+the NVFP4 GEMM. This removes the standalone packed-H2 read and dequantization
+launch.
+
+A matched four-B200 CUDA-graph check used the same `T=4096`, `D=2048`,
+`F=768`, 128-expert, top-k-8 shape with dynamic weight preparation included.
+Each value is the maximum-rank median of three 20-step windows.
+
+| Memory decision / pipeline | Separate H2 dequant | Current fused H2 Q-DQ | Delta |
+| --- | ---: | ---: | ---: |
+| forced recompute, staged | 3.0804 ms | 3.0073 ms | -73.1 us (-2.4%) |
+| forced recompute, Mega | 2.9866 ms | 2.9090 ms | -77.6 us (-2.6%) |
+| full-save, Mega | 2.2506 ms | 2.2495 ms | -1.0 us (-0.05%) |
+
+The full-save difference is measurement noise because that path obtains BF16
+H2 from its direct Q-DQ producer. The material gain is specific to recompute,
+where fusion eliminates the packed-H2 HBM read and separate decoder
+execution.
 
 ## Training Peak Memory
 

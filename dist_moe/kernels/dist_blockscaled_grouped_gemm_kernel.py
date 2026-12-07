@@ -38,8 +38,10 @@ from .blockscaled_quantization_common import (
     _compute_nvfp4_token_scales,
     _compute_row_amax_b16x2_x16,
     _cublas_blockscaled_qscale_offset,
+    _decode_scaled_nvfp4x2_to_bf16x2,
     _load_tensor_row_as_b16x2,
     _quantize_nvfp4_per_token_block_four_over_six,
+    _rcp_rn_f32,
     _reduce_nvfp4_block_amaxes,
     _scale_nvfp4_per_token_block,
     _warp_reduce_amax_f32,
@@ -718,6 +720,8 @@ class DistBlockScaledGroupedGemmKernel(BlockScaledGroupedGemmKernel):
         precomputed_swiglu: cutlass.Constexpr[bool] = False,
         ring_h1_done_offset: cutlass.Int32 = 0,
         compact_decode_rows: cutlass.Constexpr[bool] = False,
+        h2_qdq_output_base_ptr: cutlass.Int64 = 0,
+        write_h2_qdq: cutlass.Constexpr[bool] = False,
     ) -> None:
         # Activation ring (chunked NVFP4 interleaved forward): this producer
         # reads the BF16 interleaved_h2 staging and writes h2 qdata/scales at
@@ -759,6 +763,13 @@ class DistBlockScaledGroupedGemmKernel(BlockScaledGroupedGemmKernel):
         group_smem = tile_smem_ptr + quant_group * cutlass.Int32(reduction_stride)
         reduction_smem = cute.recast_ptr(group_smem, dtype=cutlass.Float32)
         barrier_id = barrier_id_base + quant_group
+        if cutlass.const_expr(write_h2_qdq):
+            h2_qdq_output_ptr = cute.make_ptr(
+                cutlass.Uint32,
+                h2_qdq_output_base_ptr,
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            )
 
         row_idx = _dispatch_quant_fetch_group_tile_id(
             mWorkCounter,
@@ -949,6 +960,7 @@ class DistBlockScaledGroupedGemmKernel(BlockScaledGroupedGemmKernel):
                     barrier_id=barrier_id,
                     number_of_threads=num_threads,
                 )
+                token_scale_inv = cutlass.Float32(0.0)
                 if cutlass.const_expr(self.NVFP4_WARP_LOCAL_ROW_SCALE):
                     warpgroup_amax = (
                         cute.arch.load(
@@ -969,6 +981,11 @@ class DistBlockScaledGroupedGemmKernel(BlockScaledGroupedGemmKernel):
                         if warp_in_group == cutlass.Int32(0):
                             mRowGlobalScaleInv[row] = token_scale_inv
                     row_scale = cute.arch.shuffle_sync(row_scale, cutlass.Int32(0))
+                    if cutlass.const_expr(write_h2_qdq):
+                        token_scale_inv = cute.arch.shuffle_sync(
+                            token_scale_inv,
+                            cutlass.Int32(0),
+                        )
                 else:
                     row_scale = cutlass.Float32(0.0)
                     warpgroup_amax = cutlass.Float32(0.0)
@@ -1015,9 +1032,13 @@ class DistBlockScaledGroupedGemmKernel(BlockScaledGroupedGemmKernel):
                             cutlass.Float32,
                             ss="cta",
                         )
+                    if cutlass.const_expr(write_h2_qdq):
+                        token_scale_inv = _rcp_rn_f32(row_scale)
 
                 # Re-scan the retained blocks with the row scale and write packed
-                # qdata plus one E4M3 scale byte per 16 input values.
+                # qdata plus one E4M3 scale byte per 16 input values. Recompute
+                # can also decode those exact register-resident values to BF16
+                # without rereading the packed activation from HBM.
                 values = cute.make_rmem_tensor(values_per_block, cutlass.Float32)
                 n_col_blocks: cutlass.Constexpr[int] = ceil_div(
                     scale_cols,
@@ -1073,6 +1094,31 @@ class DistBlockScaledGroupedGemmKernel(BlockScaledGroupedGemmKernel):
                             scale_byte,
                             cop="cs",
                         )
+                        if cutlass.const_expr(write_h2_qdq):
+                            output_word_col = scale_col * 8
+                            output_row_offset = cutlass.Int64(row) * cutlass.Int64(
+                                K // 2
+                            )
+                            for q_word_idx in cutlass.range_constexpr(2):
+                                for byte_idx in cutlass.range_constexpr(4):
+                                    shift: cutlass.Constexpr[int] = byte_idx * 8
+                                    q_byte = cutlass.Uint8(
+                                        q_words[q_word_idx] >> cutlass.Uint32(shift)
+                                    )
+                                    output_word = _decode_scaled_nvfp4x2_to_bf16x2(
+                                        q_byte,
+                                        scale_byte,
+                                        token_scale_inv,
+                                    )
+                                    cute.arch.store(
+                                        h2_qdq_output_ptr
+                                        + output_row_offset
+                                        + cutlass.Int64(
+                                            output_word_col + q_word_idx * 4 + byte_idx
+                                        ),
+                                        output_word,
+                                        cop="cs",
+                                    )
 
                 prev_tile_count = self._dispatch_quant_signal_group_tile_done(
                     mDoneCounter,
@@ -2004,6 +2050,7 @@ class DistBlockScaledGroupedGemmKernel(BlockScaledGroupedGemmKernel):
         dispatch_quant_row_global_scale_inv: cute.Tensor,
         dispatch_quant_col_q_words: cute.Tensor,
         dispatch_quant_col_scale: cute.Tensor,
+        h2_qdq_output_offset: cute.Tensor,
         pointer_strides: BlockscaledPointerStrideArgs,
         elem_sizes: cutlass.Constexpr[tuple[int, int, int]],
         G: cutlass.Constexpr[int],
@@ -2019,6 +2066,7 @@ class DistBlockScaledGroupedGemmKernel(BlockScaledGroupedGemmKernel):
         activation_buffer_size_bytes: cutlass.Int64,
         activation_offsets: cute.Tensor,
         use_activation_buffer: cutlass.Constexpr[bool],
+        write_h2_qdq: cutlass.Constexpr[bool],
         conditional_execution: cute.Tensor,
         use_conditional_execution: cutlass.Constexpr[bool],
         b_global_scale_inv_ptr: cutlass.Int64,
@@ -2264,6 +2312,7 @@ class DistBlockScaledGroupedGemmKernel(BlockScaledGroupedGemmKernel):
             mCombineSwigluRowGlobalScaleInv=dispatch_quant_row_global_scale_inv,
             mCombineSwigluColQWords=dispatch_quant_col_q_words,
             mCombineSwigluColScale=dispatch_quant_col_scale,
+            h2_qdq_output_offset=h2_qdq_output_offset,
             tensormaps=tensormaps,
             elem_size_bytes_c=elem_size_bytes_c,
             G=G,
@@ -2276,6 +2325,7 @@ class DistBlockScaledGroupedGemmKernel(BlockScaledGroupedGemmKernel):
             activation_buffer_size_bytes=activation_buffer_size_bytes,
             activation_offsets=activation_offsets,
             use_activation_buffer=use_activation_buffer,
+            write_h2_qdq=write_h2_qdq,
             conditional_execution=conditional_execution,
             use_conditional_execution=use_conditional_execution,
             b_global_scale_inv_ptr=b_global_scale_inv_ptr,

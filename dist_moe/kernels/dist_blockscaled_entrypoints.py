@@ -25,6 +25,7 @@ from .activation_buffer_kernel import (
     _activation_buffer_row_global_scale_tensor,
     _activation_buffer_row_scale_storage_byte_extent,
     _activation_buffer_tensor_with_byte_extent,
+    _require_valid_activation_buffer_range,
 )
 from .blockscaled_grouped_gemm import NVFP4
 from .combine_swiglu_quant import (
@@ -649,6 +650,7 @@ def combine_kernel(  # noqa: C901
     mCombineSwigluRowGlobalScaleInv: cute.Tensor,
     mCombineSwigluColQWords: cute.Tensor,
     mCombineSwigluColScale: cute.Tensor,
+    h2_qdq_output_offset: cute.Tensor,
     tensormaps: cute.Tensor,
     elem_size_bytes_c: cutlass.Constexpr[int],
     G: cutlass.Constexpr[int],
@@ -661,6 +663,7 @@ def combine_kernel(  # noqa: C901
     activation_buffer_size_bytes: cutlass.Int64,
     activation_offsets: cute.Tensor,
     use_activation_buffer: cutlass.Constexpr[bool],
+    write_h2_qdq: cutlass.Constexpr[bool],
     conditional_execution: cute.Tensor,
     use_conditional_execution: cutlass.Constexpr[bool],
     b_global_scale_inv_ptr: cutlass.Int64,
@@ -670,6 +673,22 @@ def combine_kernel(  # noqa: C901
     if cutlass.const_expr(use_conditional_execution):
         if conditional_execution[0] == cutlass.Int32(0):
             thread_exit()
+    h2_qdq_output_base_ptr = cutlass.Int64(0)
+    if cutlass.const_expr(write_h2_qdq):
+        h2_qdq_offset = cutlass.Int64(h2_qdq_output_offset[0])
+        activation_rows = _activation_buffer_rows(split_sizes, G)
+        if (cute.arch.block_idx()[0] == 0) & (
+            cute.arch.thread_idx()[0] == cutlass.Int32(0)
+        ):
+            _require_valid_activation_buffer_range(
+                byte_offset=h2_qdq_offset,
+                byte_extent=(
+                    cutlass.Int64(activation_rows) * cutlass.Int64(K) * cutlass.Int64(2)
+                ),
+                activation_buffer_size_bytes=activation_buffer_size_bytes,
+                warp_scoped_diagnostic=False,
+            )
+        h2_qdq_output_base_ptr = activation_buffer_base_ptr + h2_qdq_offset
     if cutlass.const_expr(use_activation_buffer):
         activation_rows = _activation_buffer_rows(split_sizes, G)
         source_element_size = cutlass.Int64(
@@ -1229,10 +1248,12 @@ def combine_kernel(  # noqa: C901
                             mRowScale=mCombineSwigluRowScale,
                             mRowGlobalScaleInv=mCombineSwigluRowGlobalScaleInv,
                             mNvfp4RecipLut=mNvfp4RecipLut,
+                            h2_qdq_output_base_ptr=h2_qdq_output_base_ptr,
                             split_sizes=split_sizes,
                             G=G,
                             M=M,
                             local_rank=local_rank,
+                            write_h2_qdq=write_h2_qdq,
                             precomputed_swiglu=self.combine_precomputed_swiglu,
                         )
                 else:

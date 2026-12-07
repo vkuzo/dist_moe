@@ -31,6 +31,7 @@ from .activation_buffer import (
     _row_quant_tuple,
     activation_buffer_placeholder as _activation_buffer_placeholder,
     ACTIVATION_OFFSET_COUNT,
+    validate_activation_buffer_launch,
 )
 from .activation_buffer_kernel import (
     _column_quantized_output,
@@ -419,6 +420,7 @@ def _fused_dist_blockscaled_grouped_gemm_combine_impl(  # noqa: C901
     use_four_over_six: bool = False,
     activation_buffer: torch.Tensor | None = None,
     activation_offsets: torch.Tensor | None = None,
+    h2_qdq_output_offset: torch.Tensor | None = None,
     conditional_execution: torch.Tensor | None = None,
     counter_storage: torch.Tensor | None = None,
     a_global_scale_inv: torch.Tensor | None = None,
@@ -441,6 +443,23 @@ def _fused_dist_blockscaled_grouped_gemm_combine_impl(  # noqa: C901
     if use_combine_swiglu_fwd and use_combine_swiglu_bwd:
         raise ValueError("combine swiglu fwd and bwd fusions are mutually exclusive")
     use_combine_swiglu = use_combine_swiglu_fwd or use_combine_swiglu_bwd
+    write_h2_qdq = h2_qdq_output_offset is not None
+    if write_h2_qdq:
+        if not use_combine_swiglu_fwd:
+            raise ValueError("H2 Q-DQ output requires fused SwiGLU forward combine")
+        if format is not NVFP4:
+            raise NotImplementedError("H2 Q-DQ output requires NVFP4 activation format")
+        if activation_buffer is None:
+            raise ValueError("H2 Q-DQ output requires an activation buffer")
+        if combine_precomputed_swiglu:
+            raise ValueError("H2 Q-DQ output requires an in-kernel SwiGLU producer")
+        assert h2_qdq_output_offset is not None
+        validate_activation_buffer_launch(
+            activation_buffer=activation_buffer,
+            activation_offsets=h2_qdq_output_offset,
+            expected_offset_count=1,
+            device=a.device,
+        )
     if use_combine_swiglu_fwd:
         if combine_swiglu_x is None or combine_swiglu_y is None:
             raise ValueError(
@@ -919,6 +938,15 @@ def _fused_dist_blockscaled_grouped_gemm_combine_impl(  # noqa: C901
         expected_offset_count=ACTIVATION_OFFSET_COUNT,
         enable_tvm_ffi=True,
     )
+    h2_qdq_output_offset_cute = (
+        from_dlpack(
+            h2_qdq_output_offset,
+            assumed_align=8,
+            **dlpack_kwargs,
+        )
+        if h2_qdq_output_offset is not None
+        else activation_offsets_cute
+    )
     stream = cutlass_torch.current_stream()
     b_global_scale_inv_ptr = (
         0 if b_global_scale_inv is None else b_global_scale_inv.data_ptr()
@@ -944,6 +972,7 @@ def _fused_dist_blockscaled_grouped_gemm_combine_impl(  # noqa: C901
             row_global_scale_inv_compile,
             col_q_words_compile,
             col_scale_compile,
+            h2_qdq_output_offset_cute,
         )
         + (
             pointer_stride_args,
@@ -961,6 +990,7 @@ def _fused_dist_blockscaled_grouped_gemm_combine_impl(  # noqa: C901
             cutlass.Int64(activation_buffer_size_bytes),
             activation_offsets_cute,
             use_activation_buffer,
+            write_h2_qdq,
             condition_cute,
             use_conditional_execution,
             cutlass.Int64(b_global_scale_inv_ptr),
@@ -984,6 +1014,7 @@ def _fused_dist_blockscaled_grouped_gemm_combine_impl(  # noqa: C901
             row_global_scale_inv_runtime,
             col_q_words_runtime,
             col_scale_runtime,
+            h2_qdq_output_offset_cute,
         )
         + (
             pointer_stride_args,
@@ -1054,6 +1085,7 @@ def _fused_dist_blockscaled_grouped_gemm_combine_impl(  # noqa: C901
         elem_c,
         use_device_tensormaps,
         use_activation_buffer,
+        write_h2_qdq,
         use_conditional_execution,
         use_global_scale_inv,
         combine_cache_tag,
@@ -1603,6 +1635,7 @@ def _fused_dist_blockscaled_grouped_gemm_dispatch_quant_impl(  # noqa: C901
             row_global_scale_inv_cute,
             compile_dispatch_col_q_words,
             compile_dispatch_col_scale,
+            activation_offsets_cute,
         )
         + (
             pointer_stride_args,
@@ -1620,6 +1653,7 @@ def _fused_dist_blockscaled_grouped_gemm_dispatch_quant_impl(  # noqa: C901
             cutlass.Int64(activation_buffer_size_bytes),
             activation_offsets_cute,
             use_activation_buffer,
+            False,
             condition_cute,
             use_conditional_execution,
             cutlass.Int64(b_global_scale_inv_ptr),
@@ -1641,6 +1675,7 @@ def _fused_dist_blockscaled_grouped_gemm_dispatch_quant_impl(  # noqa: C901
             row_global_scale_inv_cute,
             runtime_dispatch_col_q_words,
             runtime_dispatch_col_scale,
+            activation_offsets_cute,
         )
         + (
             pointer_stride_args,
@@ -1955,6 +1990,7 @@ def dist_blockscaled_grouped_gemm_fprop_swiglu_fwd_combine(  # noqa: C901
     swiglu_limit: float = SWIGLU_CLAMP_LIMIT_DEFAULT,
     activation_buffer: torch.Tensor | None = None,
     activation_offsets: torch.Tensor | None = None,
+    h2_qdq_output_offset: torch.Tensor | None = None,
     conditional_execution: torch.Tensor | None = None,
     num_recv_tokens: int | None = None,
     counter_storage: torch.Tensor | None = None,
@@ -1984,9 +2020,15 @@ def dist_blockscaled_grouped_gemm_fprop_swiglu_fwd_combine(  # noqa: C901
     `return_row_quant` additionally returns the row-quantized `h2` this kernel
     fed to the GEMM. It is produced unconditionally; the flag only surfaces it,
     so a BF16 backward can dequantize the exact FC2 A operand the forward used.
+    `h2_qdq_output_offset` additionally writes that exact operand dequantized
+    to BF16 at a device-selected activation-buffer offset.
     """
     weight_format = format if weight_format is None else weight_format
     if h2_quant is not None:
+        if h2_qdq_output_offset is not None:
+            raise ValueError(
+                "h2_qdq_output_offset requires the in-kernel SwiGLU producer"
+            )
         if precomputed_swiglu:
             raise ValueError("h2_quant and precomputed_swiglu are mutually exclusive")
         if h1 is not None:
@@ -2168,6 +2210,7 @@ def dist_blockscaled_grouped_gemm_fprop_swiglu_fwd_combine(  # noqa: C901
         use_four_over_six=use_four_over_six,
         activation_buffer=activation_buffer,
         activation_offsets=activation_offsets,
+        h2_qdq_output_offset=h2_qdq_output_offset,
         conditional_execution=conditional_execution,
         counter_storage=counter_storage,
         a_global_scale_inv=a_global_scale_inv,

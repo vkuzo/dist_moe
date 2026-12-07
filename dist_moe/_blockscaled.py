@@ -1389,6 +1389,7 @@ class _Nvfp4Bf16BackwardAdapter:
             swiglu_limit=self.execution_context.config.swiglu_limit,
             activation_buffer=activation_buffer.buffer,
             activation_offsets=combine_offsets,
+            h2_qdq_output_offset=backward_plan.h2_offset,
             num_recv_tokens=capacity_rows,
             conditional_execution=forward_plan.need_recompute,
             w_global_scale_inv=self.w2.w_global_scale_inv,
@@ -1412,18 +1413,6 @@ class _Nvfp4Bf16BackwardAdapter:
             limit=self.execution_context.config.swiglu_limit,
         )
 
-        # Recompute still obtains packed H2 as a side output of W2 FPROP.
-        # Full-save writes its exact BF16 Q-DQ result directly above.
-        _dequantize_nvfp4_activation_buffer_to_buffer(
-            activation_buffer.buffer,
-            combine_offsets[ACTIVATION_A_Q_OFFSET : ACTIVATION_A_Q_OFFSET + 1],
-            combine_offsets[ACTIVATION_A_SCALE_OFFSET : ACTIVATION_A_SCALE_OFFSET + 1],
-            num_recv_rows_1,
-            backward_plan.h2_offset,
-            forward_plan.need_recompute,
-            capacity_rows,
-            intermediate_dim,
-        )
         return h3_MD
 
 

@@ -477,6 +477,7 @@ def dist_blockscaled_grouped_gemm_fprop_swiglu_fwd_combine(
     swiglu_limit: float = SWIGLU_CLAMP_LIMIT_DEFAULT,
     activation_buffer: torch.Tensor | None = None,
     activation_offsets: torch.Tensor | None = None,
+    h2_qdq_output_offset: torch.Tensor | None = None,
     conditional_execution: torch.Tensor | None = None,
     num_recv_tokens: int | None = None,
     counter_storage: torch.Tensor | None = None,
@@ -526,6 +527,8 @@ def dist_blockscaled_grouped_gemm_fprop_swiglu_fwd_combine(
         swiglu_limit: Clamped-SwiGLU input limit.
         activation_buffer: Optional activation buffer.
         activation_offsets: Optional device-side activation-buffer offsets.
+        h2_qdq_output_offset: Optional device int64 byte offset where the
+            fused NVFP4 producer writes exact BF16 Q-DQ H2 rows.
         conditional_execution: Optional device recompute predicate.
         num_recv_tokens: Optional active received-row count.
         counter_storage: Pre-cleared decode counter storage.
@@ -565,6 +568,7 @@ def dist_blockscaled_grouped_gemm_fprop_swiglu_fwd_combine(
         swiglu_limit=swiglu_limit,
         activation_buffer=activation_buffer,
         activation_offsets=activation_offsets,
+        h2_qdq_output_offset=h2_qdq_output_offset,
         conditional_execution=conditional_execution,
         num_recv_tokens=num_recv_tokens,
         counter_storage=counter_storage,
