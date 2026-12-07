@@ -24,7 +24,7 @@ _BLOCK_SIZE = 256
 _ACTIVATION_DEQUANT_BLOCK_Q_SIZE = 2048
 _ACTIVATION_DEQUANT_NUM_WARPS = 8
 _WEIGHT_DEQUANT_BLOCK_Q_SIZE = 1024
-_WEIGHT_DEQUANT_NUM_WARPS = 4
+_WEIGHT_DEQUANT_NUM_WARPS = 1
 _TL_CUBLAS_BLOCKED_ENTRIES_PER_ATOM = tl.constexpr(CUBLAS_BLOCKED_ENTRIES_PER_ATOM)
 _TL_CUBLAS_BLOCKED_ENTRIES_PER_ROW_LANE = tl.constexpr(
     CUBLAS_BLOCKED_ENTRIES_PER_ROW_LANE
@@ -111,7 +111,7 @@ def _cublas_blocked_scale_offset(row, col, n_col_blocks):
 
 
 @triton.jit
-def _dequantize_nvfp4_weight_kernel(
+def _dequantize_nvfp4_weight_row_kernel(
     qdata_ptr,
     scale_ptr,
     global_scale_inv_ptr,
@@ -123,7 +123,7 @@ def _dequantize_nvfp4_weight_kernel(
     N_COL_BLOCKS: tl.constexpr,
     BLOCK_Q_SIZE: tl.constexpr,
 ):
-    """Decode grouped CUBLAS-blocked NVFP4 weights into contiguous BF16."""
+    """Decode one potentially partial-scale weight row per program."""
     row = tl.program_id(0)
     row_i64 = row.to(tl.int64)
     group = row // ROWS_PER_GROUP
@@ -174,6 +174,75 @@ def _dequantize_nvfp4_weight_kernel(
             decoded,
             mask=valid_q,
         )
+
+
+@triton.jit
+def _dequantize_nvfp4_weight_kernel(
+    qdata_ptr,
+    scale_ptr,
+    global_scale_inv_ptr,
+    output_ptr,
+    global_scale_inv_stride,
+    N_COLS: tl.constexpr,
+    ROWS_PER_GROUP: tl.constexpr,
+    GROUP_SCALE_ELEMENTS: tl.constexpr,
+    N_COL_BLOCKS: tl.constexpr,
+    BLOCK_Q_SIZE: tl.constexpr,
+):
+    """Decode one expert-linear tile of complete NVFP4 scale blocks."""
+    qdata = qdata_ptr.to(tl.pointer_type(tl.uint8))
+    scales = scale_ptr.to(tl.pointer_type(tl.uint8))
+    output = output_ptr.to(tl.pointer_type(tl.uint32))
+
+    q_cols: tl.constexpr = N_COLS // 2
+    scale_cols: tl.constexpr = N_COLS // 16
+    group_q_elements: tl.constexpr = ROWS_PER_GROUP * q_cols
+    group_scale_blocks: tl.constexpr = ROWS_PER_GROUP * scale_cols
+    scale_block_size: tl.constexpr = BLOCK_Q_SIZE // 8
+    group = tl.program_id(0)
+    tile = tl.program_id(1)
+
+    global_scale_inv = tl.load(
+        global_scale_inv_ptr + group.to(tl.int64) * global_scale_inv_stride,
+    ).to(tl.float32)
+    q_offsets = tile * BLOCK_Q_SIZE + tl.arange(0, BLOCK_Q_SIZE)
+    valid_q = q_offsets < group_q_elements
+    group_q_base = group.to(tl.int64) * group_q_elements
+    packed = tl.load(
+        qdata + group_q_base + q_offsets.to(tl.int64),
+        mask=valid_q,
+        other=0,
+    )
+
+    scale_block_offsets = tile * scale_block_size + tl.arange(0, scale_block_size)
+    valid_scale = scale_block_offsets < group_scale_blocks
+    scale_rows = scale_block_offsets // scale_cols
+    scale_cols_in_row = scale_block_offsets - scale_rows * scale_cols
+    inner_scale = tl.load(
+        scales
+        + group.to(tl.int64) * GROUP_SCALE_ELEMENTS
+        + _cublas_blocked_scale_offset(
+            scale_rows,
+            scale_cols_in_row,
+            N_COL_BLOCKS,
+        ).to(tl.int64),
+        mask=valid_scale,
+        other=0,
+    )
+    scale_per_q = tl.broadcast_to(
+        inner_scale[:, None],
+        (scale_block_size, 8),
+    ).reshape((BLOCK_Q_SIZE,))
+    decoded = _decode_scaled_nvfp4x2_to_bf16x2(
+        packed,
+        scale_per_q,
+        global_scale_inv,
+    )
+    tl.store(
+        output + group_q_base + q_offsets.to(tl.int64),
+        decoded,
+        mask=valid_q,
+    )
 
 
 @triton.jit
@@ -440,19 +509,44 @@ def dequantize_nvfp4_weight(
     group_scale_elements = (
         padded_rows * n_col_blocks * CUBLAS_BLOCKED_SCALE_COLS_PER_ATOM
     )
-    _dequantize_nvfp4_weight_kernel[(rows,)](
-        qdata.view(torch.uint8),
-        scale,
-        global_scale_inv,
-        output,
-        global_scale_inv.stride(0),
-        N_COLS=n_cols,
-        ROWS_PER_GROUP=rows_per_group,
-        GROUP_SCALE_ELEMENTS=group_scale_elements,
-        N_COL_BLOCKS=n_col_blocks,
-        BLOCK_Q_SIZE=_WEIGHT_DEQUANT_BLOCK_Q_SIZE,
-        num_warps=_WEIGHT_DEQUANT_NUM_WARPS,
-    )
+    if q_cols % 8 == 0:
+        groups, remaining_rows = divmod(rows, rows_per_group)
+        if remaining_rows:
+            raise ValueError("weight rows must contain complete expert groups")
+        group_q_elements = rows_per_group * q_cols
+        grid = (
+            groups,
+            triton.cdiv(group_q_elements, _WEIGHT_DEQUANT_BLOCK_Q_SIZE),
+        )
+        _dequantize_nvfp4_weight_kernel[grid](
+            qdata.view(torch.uint8),
+            scale,
+            global_scale_inv,
+            output,
+            global_scale_inv.stride(0),
+            N_COLS=n_cols,
+            ROWS_PER_GROUP=rows_per_group,
+            GROUP_SCALE_ELEMENTS=group_scale_elements,
+            N_COL_BLOCKS=n_col_blocks,
+            BLOCK_Q_SIZE=_WEIGHT_DEQUANT_BLOCK_Q_SIZE,
+            num_warps=_WEIGHT_DEQUANT_NUM_WARPS,
+        )
+    else:
+        # Partial scale blocks restart at every row and cannot be linearized
+        # across the expert without changing their ownership.
+        _dequantize_nvfp4_weight_row_kernel[(rows,)](
+            qdata.view(torch.uint8),
+            scale,
+            global_scale_inv,
+            output,
+            global_scale_inv.stride(0),
+            N_COLS=n_cols,
+            ROWS_PER_GROUP=rows_per_group,
+            GROUP_SCALE_ELEMENTS=group_scale_elements,
+            N_COL_BLOCKS=n_col_blocks,
+            BLOCK_Q_SIZE=_WEIGHT_DEQUANT_BLOCK_Q_SIZE,
+            num_warps=_WEIGHT_DEQUANT_NUM_WARPS,
+        )
     return output
 
 

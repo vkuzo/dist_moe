@@ -57,14 +57,20 @@ quantization in backward. Prepared training retains caller-owned packed
 weights and scales instead. Both paths decode packed E2M1 data and
 CUBLAS-blocked E4M3 scales with the per-expert inverse global scale, then
 supply BF16 `DQ(Q(W13))` and `DQ(Q(W2))` to native DGRAD.
-The contiguous weight decoder assigns one Triton program to each logical
-weight row and processes 1,024 packed bytes per tile. Each packed byte and
-each scale are loaded once: the Blackwell `e2m1x2` conversion produces a
-BF16 pair, one E4M3 scale is broadcast across its eight packed bytes, and the
-pair is written with one 32-bit store. The per-expert inverse global scale is
-loaded once per row and applied in FP32 before the final BF16 conversion.
-This entry point accepts only the contiguous grouped weight representation;
-activation reconstruction uses its separate planner-owned buffer decoder.
+The contiguous weight decoder partitions each expert into linear tiles of
+1,024 packed bytes using one 32-thread Triton program. A tile may cross
+logical weight rows because every supported training dimension contains
+complete 16-value scale blocks, but it never crosses an expert boundary or
+changes the expert-global scale. Logical scale-block indices are mapped back
+to row and column coordinates before addressing the CUBLAS-blocked scale
+layout. Each packed byte and scale are loaded once: the Blackwell `e2m1x2`
+conversion produces a BF16 pair, one E4M3 scale is broadcast across its eight
+packed bytes, and the pair is written with one 32-bit store. The per-expert
+inverse global scale is loaded once per tile and applied in FP32 before the
+final BF16 conversion. A row-oriented fallback retains support for a partial
+scale block at the end of K. This entry point accepts only the contiguous
+grouped weight representation; activation reconstruction uses its separate
+planner-owned buffer decoder.
 
 The default W13 rows concatenate gate and up projections for both staged and
 Mega execution. Opt-in `fuse_swiglu=True` preparation is restricted to Mega
