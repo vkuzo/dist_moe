@@ -119,12 +119,17 @@ def _chunked_mega_producer_topology(
         if nvfp4_wide_row_quant:
             row_reduction_slots = warps_per_group + 2
     if nvfp4_row_quant_warps:
-        if warps_per_group != 8 or warps_per_group % nvfp4_row_quant_warps:
-            raise ValueError("row-quant groups must split the wide NVFP4 group")
-        # The single dispatch group's reduction span holds every row group.
+        forward_quant_warps = 8 if nvfp4_wide_row_quant else 4
+        if forward_quant_warps % nvfp4_row_quant_warps:
+            raise ValueError("row-quant groups must divide the producer warps")
+        storage_groups = max(1, forward_quant_warps // warps_per_group)
+        row_groups = forward_quant_warps // nvfp4_row_quant_warps
+        required_slots = row_groups * (nvfp4_row_quant_warps + 2)
+        # Storage is allocated per ordinary producer group, while each
+        # independently sized row group consumes warps + 2 reduction slots.
         row_reduction_slots = max(
             row_reduction_slots,
-            warps_per_group // nvfp4_row_quant_warps * (nvfp4_row_quant_warps + 2),
+            (required_slots + storage_groups - 1) // storage_groups,
         )
     if dispatch_quant_warps % warps_per_group != 0:
         raise ValueError("dispatch quant warps must divide evenly into producer groups")

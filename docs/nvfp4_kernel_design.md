@@ -154,6 +154,19 @@ reduce its block maxima, and publish packed H2, blocked E4M3 scales, and the
 FP32 inverse row scale. MXFP8 has no per-token global scale and can quantize
 interleaved H2 in the epilogue without this dense staging.
 
+For regular and Four-over-Six interleaved NVFP4 decode using the
+high-throughput producer topology, launches estimated at 64 through 96 routed
+rows per local expert assign one warp to each H2 row when the H2 width is at
+most 1536. Each lane therefore processes at most three 16-value blocks, and
+the four quantization warps process four complete rows concurrently. The
+policy is independent of the NVFP4 scaling recipe, hidden dimension, exact
+32-row padding bucket, routing skew, and receive-capacity overprovisioning.
+The host estimate cannot observe masked rows inside a fixed physical batch,
+so estimates of 128 rows or more retain the existing width; this avoids
+selecting the topology for lightly populated fixed-shape launches.
+Lower-occupancy launches, wider H2 rows, and other producer topologies retain
+their separately selected producer-group widths.
+
 When `use_four_over_six=True`, the quant producers reserve an outer range of
 256 instead of 448 and form scale-for-6 and scale-for-4 candidates per
 16-value block. They cast packed E2M1 and E4M3 pairs directly to FP16, multiply

@@ -81,6 +81,8 @@ from dist_moe.formats import (
 from dist_moe.kernels import (
     activation_buffer as kernel_activation_buffer,
     blockscaled_quantize as blockscaled_quantize_impl,
+    chunked_mega_blockscaled_grouped_gemm_kernel as chunked_mega_kernel_impl,
+    chunked_mega_blockscaled_policy as chunked_mega_policy_impl,
     config as grouped_gemm_config_impl,
     dist_grouped_gemm as dist_grouped_gemm_impl,
     grouped_gemm as grouped_gemm_impl,
@@ -1230,6 +1232,78 @@ class DistMoeConfigTest(unittest.TestCase):
                 )
                 self.assertEqual(launch_multiple, expected_launch)
                 self.assertEqual(expected_routing % launch_multiple, 0)
+
+    def test_nvfp4_mega_inference_row_quant_group_policy(self) -> None:
+        """Bound one-warp regular and Four-over-Six H2 row quantization."""
+        select = chunked_mega_policy_impl._nvfp4_row_quant_warps_per_group
+        common = {
+            "format": chunked_mega_kernel_impl.NVFP4,
+            "high_throughput": True,
+            "wide_row_quant": False,
+            "routed_prefill": False,
+            "routed_rows_per_group": 64.0,
+            "interleaved_fc13": True,
+            "intermediate_dim": 768,
+        }
+        self.assertEqual(select(**common), 1)
+        for routed_rows in (64.0, 65.0, 80.0, 95.0, 96.0):
+            with self.subTest(routed_rows=routed_rows):
+                self.assertEqual(
+                    select(**{**common, "routed_rows_per_group": routed_rows}),
+                    1,
+                )
+        for intermediate_dim in (256, 512, 768, 1024, 1536):
+            with self.subTest(intermediate_dim=intermediate_dim):
+                self.assertEqual(
+                    select(**{**common, "intermediate_dim": intermediate_dim}),
+                    1,
+                )
+        for override in (
+            {"routed_rows_per_group": 32.0},
+            {"routed_rows_per_group": 63.0},
+            {"routed_rows_per_group": 97.0},
+            {"routed_rows_per_group": 128.0},
+            {"routed_rows_per_group": 256.0},
+            {"routed_rows_per_group": None},
+            {"interleaved_fc13": False},
+            {"intermediate_dim": 1792},
+            {"high_throughput": False},
+        ):
+            with self.subTest(override=override):
+                self.assertEqual(select(**{**common, **override}), 0)
+        self.assertEqual(
+            select(
+                **{
+                    **common,
+                    "routed_prefill": True,
+                    "routed_rows_per_group": 96.0,
+                }
+            ),
+            1,
+        )
+        self.assertEqual(
+            select(
+                **{
+                    **common,
+                    "high_throughput": False,
+                    "wide_row_quant": True,
+                    "routed_prefill": True,
+                    "intermediate_dim": 4096,
+                }
+            ),
+            2,
+        )
+        topology = chunked_mega_kernel_impl._chunked_mega_producer_topology
+        self.assertEqual(
+            topology(
+                format=chunked_mega_kernel_impl.NVFP4,
+                dispatch_quant_warps=8,
+                nvfp4_high_throughput=True,
+                nvfp4_wide_row_quant=False,
+                nvfp4_row_quant_warps=1,
+            ),
+            (2, 4, 6),
+        )
 
     def test_mega_bprop_rejects_swap_ab_paged_scale_rows(self) -> None:
         """Mega DGRAD+WGRAD rejects SWAP_AB tiles with paged row scales.
