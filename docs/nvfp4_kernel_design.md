@@ -132,6 +132,13 @@ problem and pipeline records to `gemm_warp_roles` and the tile scheduler.
 Those components share one descriptor, layout, and readiness contract rather
 than maintaining separate training and inference arithmetic.
 
+For the high-throughput `D=2048`, `F=768` Mega training geometry, each of the
+four forward-quant warps owns an independent H2 row. A row has 48 sixteen-value
+blocks, so one warp retains one or two blocks per lane while four rows progress
+concurrently. Other high-throughput geometries retain the ordinary two-warp
+row group; the square `D=F=4096` policy keeps its separately tuned wide-row
+topology. Packed-X gather grouping is unchanged.
+
 <a id="interleaved-mega-inference"></a>
 ## Interleaved Mega inference
 
