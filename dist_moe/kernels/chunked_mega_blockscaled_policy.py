@@ -29,6 +29,7 @@ _A8W4_DEEP_FC2_MULTI_TILE_MIN_ROUTED_ROWS_PER_GROUP = 8192
 _NVFP4_ONE_WARP_H2_MIN_ROUTED_ROWS_PER_GROUP = 64
 _NVFP4_ONE_WARP_H2_MAX_ROUTED_ROWS_PER_GROUP = 96
 _NVFP4_ONE_WARP_H2_VALUES_PER_LANE = 3 * 16
+_NVFP4_H2_HEAVY_WARP_ROLE_ROWS_PER_GROUP = 96
 
 
 def _use_nvfp4_high_throughput_topology(
@@ -114,6 +115,47 @@ def _nvfp4_row_quant_warps_per_group(
     ):
         return 1
     return 0
+
+
+def _nvfp4_h2_heavy_warp_roles(
+    *,
+    format: BlockScaledFormatSpec,
+    high_throughput: bool,
+    wide_row_quant: bool,
+    row_quant_warps: int,
+    routed_rows_per_group: float | None,
+    use_four_over_six: bool,
+    interleaved_fc13: bool,
+) -> tuple[int, int, int] | None:
+    """Select a fixed-budget gather, epilogue, and H2 warp split.
+
+    Args:
+        format: Activation block-scaled format.
+        high_throughput: Whether the launch uses high-throughput producers.
+        wide_row_quant: Whether wide-row H2 quantization is active.
+        row_quant_warps: Warps assigned to each complete H2 row.
+        routed_rows_per_group: Estimated rows routed to each local expert.
+        use_four_over_six: Whether Four-over-Six quantization is active.
+        interleaved_fc13: Whether W13 uses the interleaved inference layout.
+
+    Returns:
+        Dispatch warps, epilogue warpgroups, and H2 quantization warps, or
+        ``None`` to retain the ordinary topology.
+    """
+    if (
+        format is NVFP4
+        and high_throughput
+        and not wide_row_quant
+        and row_quant_warps == 1
+        and routed_rows_per_group == _NVFP4_H2_HEAVY_WARP_ROLE_ROWS_PER_GROUP
+        and use_four_over_six
+        and interleaved_fc13
+    ):
+        # Four fixed service warps leave 20 of the 24 CTA warps for scalable
+        # roles: one gather warpgroup, two epilogue warpgroups, and two H2
+        # quantization warpgroups.
+        return (4, 2, 8)
+    return None
 
 
 def _use_vector_dispatch_scale_copy(
