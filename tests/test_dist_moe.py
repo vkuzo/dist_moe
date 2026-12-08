@@ -81,6 +81,8 @@ from dist_moe.formats import (
 from dist_moe.kernels import (
     activation_buffer as kernel_activation_buffer,
     blockscaled_quantize as blockscaled_quantize_impl,
+    chunked_mega_blockscaled_grouped_gemm_kernel as chunked_mega_kernel_impl,
+    chunked_mega_blockscaled_policy as chunked_mega_policy_impl,
     config as grouped_gemm_config_impl,
     dist_grouped_gemm as dist_grouped_gemm_impl,
     grouped_gemm as grouped_gemm_impl,
@@ -1230,6 +1232,56 @@ class DistMoeConfigTest(unittest.TestCase):
                 )
                 self.assertEqual(launch_multiple, expected_launch)
                 self.assertEqual(expected_routing % launch_multiple, 0)
+
+    def test_nvfp4_mega_row_quant_group_policy(self) -> None:
+        """Keep narrow H2 row concurrency scoped to its measured geometry."""
+        select = chunked_mega_policy_impl._nvfp4_row_quant_warps_per_group
+        common = {
+            "format": chunked_mega_kernel_impl.NVFP4,
+            "high_throughput": True,
+            "wide_row_quant": False,
+            "routed_prefill": True,
+            "interleaved_fc13": False,
+            "hidden_dim": 2048,
+            "intermediate_dim": 768,
+        }
+        self.assertEqual(select(**common), 1)
+        self.assertEqual(select(**{**common, "interleaved_fc13": True}), 0)
+        self.assertEqual(select(**{**common, "intermediate_dim": 1024}), 0)
+        self.assertEqual(select(**{**common, "high_throughput": False}), 0)
+        self.assertEqual(
+            select(
+                **{
+                    **common,
+                    "high_throughput": False,
+                    "wide_row_quant": True,
+                    "hidden_dim": 4096,
+                    "intermediate_dim": 4096,
+                }
+            ),
+            2,
+        )
+        topology = chunked_mega_kernel_impl._chunked_mega_producer_topology
+        self.assertEqual(
+            topology(
+                format=chunked_mega_kernel_impl.NVFP4,
+                dispatch_quant_warps=8,
+                nvfp4_high_throughput=True,
+                nvfp4_wide_row_quant=False,
+                nvfp4_row_quant_warps=1,
+            ),
+            (2, 4, 6),
+        )
+        self.assertEqual(
+            topology(
+                format=chunked_mega_kernel_impl.NVFP4,
+                dispatch_quant_warps=8,
+                nvfp4_high_throughput=False,
+                nvfp4_wide_row_quant=True,
+                nvfp4_row_quant_warps=2,
+            ),
+            (8, 1, 16),
+        )
 
     def test_mega_bprop_rejects_swap_ab_paged_scale_rows(self) -> None:
         """Mega DGRAD+WGRAD rejects SWAP_AB tiles with paged row scales.

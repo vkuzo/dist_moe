@@ -72,6 +72,43 @@ def _use_nvfp4_wide_row_quant(
     )
 
 
+def _nvfp4_row_quant_warps_per_group(
+    *,
+    format: BlockScaledFormatSpec,
+    high_throughput: bool,
+    wide_row_quant: bool,
+    routed_prefill: bool,
+    interleaved_fc13: bool,
+    hidden_dim: int,
+    intermediate_dim: int,
+) -> int:
+    """Select an independently tuned NVFP4 H2 row-producer group width.
+
+    Args:
+        format: Activation block-scaled format.
+        high_throughput: Whether the launch uses the prefill producer topology.
+        wide_row_quant: Whether the square-shape wide-row topology is active.
+        routed_prefill: Whether routed capacity selects prefill scheduling.
+        interleaved_fc13: Whether W13 uses the inference-only interleaved layout.
+        hidden_dim: Expert input and output width.
+        intermediate_dim: SwiGLU output width.
+
+    Returns:
+        Warps per H2 row producer, or zero to reuse the dispatch group width.
+    """
+    if format is not NVFP4:
+        return 0
+    if wide_row_quant and routed_prefill:
+        return 2
+    if (
+        high_throughput
+        and not interleaved_fc13
+        and (hidden_dim, intermediate_dim) == (2048, 768)
+    ):
+        return 1
+    return 0
+
+
 def _use_vector_dispatch_scale_copy(
     *,
     format: BlockScaledFormatSpec,

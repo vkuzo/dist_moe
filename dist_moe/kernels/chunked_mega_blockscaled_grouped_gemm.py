@@ -70,6 +70,7 @@ from .chunked_mega_blockscaled_policy import (
     _mega_fp4_mma_atom_n,
     _stage_all_fc13,
     _use_nvfp4_high_throughput_topology,
+    _nvfp4_row_quant_warps_per_group,
     _use_nvfp4_wide_row_quant,
     _use_smaller_swiglu_epilogue,
     _use_staged_swiglu_fragment,
@@ -1762,9 +1763,15 @@ def chunked_mega_blockscaled_grouped_gemm_fprop_swiglu_fwd(  # noqa: C901
         hidden_dim=hidden_dim,
         intermediate_dim=intermediate_dim,
     )
-    # From 16 routed rows per SM one wide group serializes too many h2 rows per
-    # CTA; four 2-warp groups run four chains.
-    nvfp4_row_quant_warps = 2 if nvfp4_wide_row_quant and routed_prefill else 0
+    nvfp4_row_quant_warps = _nvfp4_row_quant_warps_per_group(
+        format=format,
+        high_throughput=nvfp4_high_throughput,
+        wide_row_quant=nvfp4_wide_row_quant,
+        routed_prefill=routed_prefill,
+        interleaved_fc13=interleaved_fc13,
+        hidden_dim=hidden_dim,
+        intermediate_dim=intermediate_dim,
+    )
     if activation_buffer is not None and not use_device_tensormaps:
         raise ValueError(
             "GPU-offset-backed activation_buffer operands require device tensor maps; "
