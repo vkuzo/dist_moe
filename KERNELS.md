@@ -1,7 +1,11 @@
 # NVFP4 Forward and Backward
 
-The graphs document the BF16 baseline and the implemented NVFP4 training
-path. Each execution path is shown in its own vertical section.
+The graphs compare the current upstream BF16 training baseline with the NVFP4
+training path added by this fork. Each execution path is shown in its own
+vertical section. Upstream-owned forward-only inference behavior is outside
+this comparison unless the fork changes it. The canonical local contracts
+remain in [`docs/bf16_execution.md`](docs/bf16_execution.md) and
+[`docs/nvfp4_execution.md`](docs/nvfp4_execution.md).
 
 Legend:
 
@@ -67,6 +71,21 @@ w_bf16 [E,N,K]
                                ▼
 w_nvfp4 = {w_qdata, w_block_scale, w_global_scale_inv_f32}
 ```
+
+### Forward-only inference differences from upstream
+
+Relative to current upstream, this fork changes two NVFP4 kernel policies:
+
+- Four-over-Six candidate selection is fused into source activation, weight,
+  and H2 quantization. It changes scale/qdata selection but adds no launch and
+  keeps the upstream NVFP4 wire layout.
+- For interleaved Mega decode, regular and Four-over-Six launches estimated at
+  64--96 routed rows per local expert use one H2 quantization warp per row when
+  `F <= 1536`. Other row estimates, wider H2, non-interleaved weights, and the
+  training path retain the upstream producer-group width.
+
+The persistent CuTe cache changes compilation ownership, not the runtime
+kernel graph, and is therefore not drawn below.
 
 ## BF16
 
@@ -505,7 +524,7 @@ Native BF16 weights and topk_ids/scores are also retained.
 
 x_gathered_nvfp4, h2_nvfp4, published x_nvfp4, w13_nvfp4, and
 w2_nvfp4 are transient. Saved x_q_dq_for_bwd_bf16 and h1_bf16
-retain the M_pad routed-row layout on current main.
+retain the M_pad routed-row layout in this fork.
 ```
 
 ### Backward
@@ -896,7 +915,7 @@ Native BF16 weights and topk_ids/scores are also retained.
 x_row_nvfp4, fallback x_gathered_nvfp4, h2_nvfp4, published x_nvfp4,
 w13_nvfp4, and
 w2_nvfp4 are transient. Saved x_q_dq_for_bwd_bf16 and h1_bf16
-retain the M_pad routed-row layout on current main.
+retain the M_pad routed-row layout in this fork.
 ```
 
 At the shared BF16 gradient-math boundary, NVFP4 supplies these reconstructed
