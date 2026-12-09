@@ -167,6 +167,14 @@ selecting the topology for lightly populated fixed-shape launches.
 Lower-occupancy launches, wider H2 rows, and other producer topologies retain
 their separately selected producer-group widths.
 
+For Four-over-Six at an estimate of 96 routed rows per local expert, the role
+policy keeps the 24-warp CTA budget fixed while moving one warpgroup from peer
+gather to H2 quantization. The resulting roles use four gather warps, eight
+epilogue warps, eight H2 quantization warps, and four loader, MMA, and relay
+service warps. This doubles the number of H2 rows in flight without reducing
+the parallel epilogue. Regular NVFP4 and other routed depths retain the
+ordinary eight-gather, eight-epilogue, four-H2 split.
+
 When `use_four_over_six=True`, the quant producers reserve an outer range of
 256 instead of 448 and form scale-for-6 and scale-for-4 candidates per
 16-value block. They cast packed E2M1 and E4M3 pairs directly to FP16, multiply

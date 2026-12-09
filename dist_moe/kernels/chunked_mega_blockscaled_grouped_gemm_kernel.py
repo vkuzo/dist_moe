@@ -109,6 +109,7 @@ def _chunked_mega_producer_topology(
     nvfp4_high_throughput: bool,
     nvfp4_wide_row_quant: bool,
     nvfp4_row_quant_warps: int = 0,
+    nvfp4_forward_quant_warps: int = 0,
 ) -> tuple[int, int, int]:
     warps_per_group = 2
     row_reduction_slots = (
@@ -119,7 +120,9 @@ def _chunked_mega_producer_topology(
         if nvfp4_wide_row_quant:
             row_reduction_slots = warps_per_group + 2
     if nvfp4_row_quant_warps:
-        forward_quant_warps = 8 if nvfp4_wide_row_quant else 4
+        forward_quant_warps = nvfp4_forward_quant_warps or (
+            8 if nvfp4_wide_row_quant else 4
+        )
         if forward_quant_warps % nvfp4_row_quant_warps:
             raise ValueError("row-quant groups must divide the producer warps")
         storage_groups = max(1, forward_quant_warps // warps_per_group)
@@ -189,10 +192,10 @@ class ChunkedMegaBlockScaledGroupedGemmKernel(base.MegaBlockScaledGroupedGemmKer
     SWIGLU_VALUES_PER_THREAD: int = MEGA_BLOCKSCALED_SWIGLU_VALUES_PER_THREAD
     SWAPPED_AXIS_PER_CTA: bool = True
 
-    # Warp roles are laid out on warpgroup boundaries (0-3 / 4-7 / 8-11 / 12-15 /
-    # 16-19) so a per-role setmaxnreg stays legal. The peer-token gather owns two
-    # full warpgroups: it moves the whole dispatched activation operand and is the
-    # throughput limiter for FC13, more so as hidden_dim grows.
+    # Warp roles stay on warpgroup boundaries so per-role register redistribution
+    # remains legal. The ordinary wide topology gives peer gather two warpgroups;
+    # measured H2-heavy decode can transfer one of them to forward quantization
+    # without changing the CTA's total warp budget.
     DISPATCH_TOTAL_WARPS: int = 20
     DISPATCH_QUANT_WARP_IDS: tuple[int, ...] = (0, 1, 2, 3, 4, 5, 6, 7)
     DISPATCH_QUANT_FIRST_WARP: int = 0
@@ -777,36 +780,38 @@ class ChunkedMegaBlockScaledGroupedGemmKernel(base.MegaBlockScaledGroupedGemmKer
             )
 
     def _configure_warp_topology(
-        self, wide_gather: bool, epilogue_warpgroups: int = 1
+        self,
+        wide_gather: bool,
+        epilogue_warpgroups: int = 1,
+        dispatch_quant_warps: int = 0,
+        forward_quant_warps: int = 0,
     ) -> None:
         if epilogue_warpgroups not in (1, 2):
             raise ValueError("EPILOGUE_WARPGROUPS must be 1 or 2")
+        if not dispatch_quant_warps:
+            dispatch_quant_warps = 8 if wide_gather else 4
+        if dispatch_quant_warps not in (4, 8):
+            raise ValueError("dispatch quant warps must be 4 or 8")
+        if not forward_quant_warps:
+            forward_quant_warps = 4
+        if forward_quant_warps not in (4, 8):
+            raise ValueError("forward quant warps must be 4 or 8")
         self.VECTOR_DISPATCH_SCALE_COPY = wide_gather and self.format is NVFP4
-        if wide_gather:
-            self.DISPATCH_QUANT_WARP_IDS = (0, 1, 2, 3, 4, 5, 6, 7)
-            self.TMA_AB_WARP_ID = 8
-            self.MMA_WARP_ID = 9
-            self.TMA_B_WARP_ID = 10
-            self.EPILOG_WARP_IDS = (12, 13, 14, 15)
-            self.FORWARD_QUANT_FIRST_WARP = 16
-            self.FORWARD_QUANT_LAST_WARP = 20
-            self.FORWARD_QUANT_SYNC_BAR = 7
-        else:
-            self.DISPATCH_QUANT_WARP_IDS = (0, 1, 2, 3)
-            self.TMA_AB_WARP_ID = 4
-            self.MMA_WARP_ID = 5
-            self.TMA_B_WARP_ID = 6
-            self.EPILOG_WARP_IDS = (8, 9, 10, 11)
-            self.FORWARD_QUANT_FIRST_WARP = 12
-            self.FORWARD_QUANT_LAST_WARP = 16
-            self.FORWARD_QUANT_SYNC_BAR = 5
-        extra_warps = 4 * (epilogue_warpgroups - 1)
+        self.DISPATCH_QUANT_WARP_IDS = tuple(range(dispatch_quant_warps))
+        self.TMA_AB_WARP_ID = dispatch_quant_warps
+        self.MMA_WARP_ID = dispatch_quant_warps + 1
+        self.TMA_B_WARP_ID = dispatch_quant_warps + 2
+        epilogue_first_warp = dispatch_quant_warps + 4
+        epilogue_warps = 4 * epilogue_warpgroups
         self.EPILOG_WARP_IDS = tuple(
-            range(self.EPILOG_WARP_IDS[0], self.FORWARD_QUANT_FIRST_WARP + extra_warps)
+            range(epilogue_first_warp, epilogue_first_warp + epilogue_warps)
         )
         self.EPILOG_WG_THREADS = 128 * epilogue_warpgroups
-        self.FORWARD_QUANT_FIRST_WARP += extra_warps
-        self.FORWARD_QUANT_LAST_WARP += extra_warps
+        self.FORWARD_QUANT_FIRST_WARP = epilogue_first_warp + epilogue_warps
+        self.FORWARD_QUANT_LAST_WARP = (
+            self.FORWARD_QUANT_FIRST_WARP + forward_quant_warps
+        )
+        self.FORWARD_QUANT_SYNC_BAR = 7 if dispatch_quant_warps == 8 else 5
         self.DISPATCH_QUANT_WARPS = len(self.DISPATCH_QUANT_WARP_IDS)
         self.COMBINE_SWIGLU_QUANT_FIRST_WARP = self.FORWARD_QUANT_FIRST_WARP
         self.DISPATCH_QUANT_GROUPS = (
@@ -831,6 +836,12 @@ class ChunkedMegaBlockScaledGroupedGemmKernel(base.MegaBlockScaledGroupedGemmKer
         self.NVFP4_GROUP_SOURCE_WAIT = wide_row_quant
         self.NVFP4_WARP_LEADER_ROW_SCALE_LOAD = wide_row_quant
         self.NVFP4_WARP_LOCAL_ROW_SCALE = not high_throughput and not wide_row_quant
+        if not high_throughput and self.VECTOR_DISPATCH_SCALE_COPY:
+            self.FORWARD_QUANT_LAST_WARP = self.FORWARD_QUANT_FIRST_WARP + 8
+            self.DISPATCH_TOTAL_WARPS = self.FORWARD_QUANT_LAST_WARP
+            self.DISPATCH_THREADS_PER_CTA = 32 * self.DISPATCH_TOTAL_WARPS
+            self.TOTAL_WARPS = self.DISPATCH_TOTAL_WARPS
+            self.THREADS_PER_CTA = self.DISPATCH_THREADS_PER_CTA
         (
             self.DISPATCH_QUANT_WARPS_PER_GROUP,
             self.DISPATCH_QUANT_GROUPS,
@@ -841,18 +852,14 @@ class ChunkedMegaBlockScaledGroupedGemmKernel(base.MegaBlockScaledGroupedGemmKer
             nvfp4_high_throughput=high_throughput,
             nvfp4_wide_row_quant=wide_row_quant,
             nvfp4_row_quant_warps=row_quant_warps,
+            nvfp4_forward_quant_warps=(
+                self.FORWARD_QUANT_LAST_WARP - self.FORWARD_QUANT_FIRST_WARP
+            ),
         )
         self.NVFP4_ROW_SCALE_SLOT = self.NVFP4_ROW_REDUCTION_SLOTS - 1
         self.DISPATCH_QUANT_GROUP_THREADS = 32 * self.DISPATCH_QUANT_WARPS_PER_GROUP
         if high_throughput:
             self.FORWARD_COPY_COL_TILES_PER_WORK = 16
-        else:
-            if self.VECTOR_DISPATCH_SCALE_COPY:
-                self.FORWARD_QUANT_LAST_WARP = self.FORWARD_QUANT_FIRST_WARP + 8
-                self.DISPATCH_TOTAL_WARPS = self.FORWARD_QUANT_LAST_WARP
-                self.DISPATCH_THREADS_PER_CTA = 32 * self.DISPATCH_TOTAL_WARPS
-                self.TOTAL_WARPS = self.DISPATCH_TOTAL_WARPS
-                self.THREADS_PER_CTA = self.DISPATCH_THREADS_PER_CTA
         self.DISPATCH_QUANT_SCALE_COLS_PER_TILE = (
             self.DISPATCH_QUANT_WARPS_PER_GROUP
             * self.DISPATCH_QUANT_MICROTILES_PER_WARP
@@ -909,7 +916,10 @@ class ChunkedMegaBlockScaledGroupedGemmKernel(base.MegaBlockScaledGroupedGemmKer
         kernel.PIPELINE_CHUNK_ROWS = chunk_rows
         kernel.INTERLEAVED_FC13 = interleaved_fc13
         kernel._configure_warp_topology(
-            wide_gather, int(config.get("EPILOGUE_WARPGROUPS", 1))
+            wide_gather,
+            int(config.get("EPILOGUE_WARPGROUPS", 1)),
+            int(config.get("MEGA_DISPATCH_QUANT_WARPS", 0)),
+            int(config.get("MEGA_FORWARD_QUANT_WARPS", 0)),
         )
         kernel.SWIGLU_VALUES_PER_THREAD = int(
             config.get(

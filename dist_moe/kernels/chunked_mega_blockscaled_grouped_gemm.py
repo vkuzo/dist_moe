@@ -68,6 +68,7 @@ from .chunked_mega_blockscaled_policy import (
     _DEEP_FC2_ONE_TILE_MIN_ROUTED_ROWS,
     _fc2_tiles_per_schedule_item,
     _mega_fp4_mma_atom_n,
+    _nvfp4_h2_heavy_warp_roles,
     _nvfp4_row_quant_warps_per_group,
     _stage_all_fc13,
     _use_nvfp4_high_throughput_topology,
@@ -629,7 +630,10 @@ def _verify_chunked_mega_smem_estimate(
         config,
         format=format,
         groups=groups,
-        dispatch_quant_groups=kernel.DISPATCH_QUANT_GROUPS,
+        dispatch_quant_groups=max(
+            kernel.DISPATCH_QUANT_GROUPS,
+            kernel.nvfp4_swiglu_quant_groups if format is NVFP4 else 0,
+        ),
         nvfp4_row_reduction_slots=kernel.NVFP4_ROW_REDUCTION_SLOTS,
         use_global_scale_inv=use_global_scale_inv,
     )
@@ -1774,6 +1778,15 @@ def chunked_mega_blockscaled_grouped_gemm_fprop_swiglu_fwd(  # noqa: C901
         interleaved_fc13=interleaved_fc13,
         intermediate_dim=intermediate_dim,
     )
+    nvfp4_warp_roles = _nvfp4_h2_heavy_warp_roles(
+        format=format,
+        high_throughput=nvfp4_high_throughput,
+        wide_row_quant=nvfp4_wide_row_quant,
+        row_quant_warps=nvfp4_row_quant_warps,
+        routed_rows_per_group=routed_rows_per_group,
+        use_four_over_six=use_four_over_six,
+        interleaved_fc13=interleaved_fc13,
+    )
     if activation_buffer is not None and not use_device_tensormaps:
         raise ValueError(
             "GPU-offset-backed activation_buffer operands require device tensor maps; "
@@ -1865,10 +1878,34 @@ def chunked_mega_blockscaled_grouped_gemm_fprop_swiglu_fwd(  # noqa: C901
         and not config.get("USE_SM103_ULTRA", False)
     )
     native_forward_contract = forward_only_contract and not use_device_tensormaps
-    if auto_pipeline_depth:
-        dispatch_quant_warps = 8 if wide_gather else 4
+    explicit_warp_roles = (
+        "MEGA_DISPATCH_QUANT_WARPS" in config or "MEGA_FORWARD_QUANT_WARPS" in config
+    )
+    if (
+        auto_inference_tuning
+        and auto_decode_config
+        and forward_only_contract
+        and nvfp4_warp_roles is not None
+        and not explicit_warp_roles
+        and int(config.get("EPILOGUE_WARPGROUPS", 2)) == 2
+    ):
         (
-            _,
+            config["MEGA_DISPATCH_QUANT_WARPS"],
+            config["EPILOGUE_WARPGROUPS"],
+            config["MEGA_FORWARD_QUANT_WARPS"],
+        ) = nvfp4_warp_roles
+    dispatch_quant_warps = int(
+        config.get("MEGA_DISPATCH_QUANT_WARPS", 8 if wide_gather else 4)
+    )
+    forward_quant_warps = int(
+        config.get(
+            "MEGA_FORWARD_QUANT_WARPS",
+            8 if nvfp4_wide_row_quant and not nvfp4_high_throughput else 4,
+        )
+    )
+    if auto_pipeline_depth:
+        (
+            producer_group_warps,
             dispatch_quant_groups,
             nvfp4_row_reduction_slots,
         ) = _chunked_mega_producer_topology(
@@ -1877,7 +1914,13 @@ def chunked_mega_blockscaled_grouped_gemm_fprop_swiglu_fwd(  # noqa: C901
             nvfp4_high_throughput=nvfp4_high_throughput,
             nvfp4_wide_row_quant=nvfp4_wide_row_quant,
             nvfp4_row_quant_warps=nvfp4_row_quant_warps,
+            nvfp4_forward_quant_warps=forward_quant_warps,
         )
+        if format is NVFP4:
+            dispatch_quant_groups = max(
+                dispatch_quant_groups,
+                forward_quant_warps // (nvfp4_row_quant_warps or producer_group_warps),
+            )
 
         def finalize_feature(candidate):
             return _finalize_chunked_mega_inference_pipeline(
@@ -2494,16 +2537,22 @@ def chunked_mega_blockscaled_grouped_gemm_fprop_swiglu_fwd(  # noqa: C901
         num_sms=num_sms,
     ):
         (
-            _,
+            producer_group_warps,
             dispatch_quant_groups,
             nvfp4_row_reduction_slots,
         ) = _chunked_mega_producer_topology(
             format=format,
-            dispatch_quant_warps=8 if wide_gather else 4,
+            dispatch_quant_warps=dispatch_quant_warps,
             nvfp4_high_throughput=nvfp4_high_throughput,
             nvfp4_wide_row_quant=nvfp4_wide_row_quant,
             nvfp4_row_quant_warps=nvfp4_row_quant_warps,
+            nvfp4_forward_quant_warps=forward_quant_warps,
         )
+        if format is NVFP4:
+            dispatch_quant_groups = max(
+                dispatch_quant_groups,
+                forward_quant_warps // (nvfp4_row_quant_warps or producer_group_warps),
+            )
         previous_epilogue_config = config
         config = _widen_chunked_mega_epilogue(
             config,
@@ -2524,16 +2573,22 @@ def chunked_mega_blockscaled_grouped_gemm_fprop_swiglu_fwd(  # noqa: C901
         auto_inference_tuning and auto_config and forward_only_contract
     ):
         (
-            _,
+            producer_group_warps,
             dispatch_quant_groups,
             nvfp4_row_reduction_slots,
         ) = _chunked_mega_producer_topology(
             format=format,
-            dispatch_quant_warps=8 if wide_gather else 4,
+            dispatch_quant_warps=dispatch_quant_warps,
             nvfp4_high_throughput=nvfp4_high_throughput,
             nvfp4_wide_row_quant=nvfp4_wide_row_quant,
             nvfp4_row_quant_warps=nvfp4_row_quant_warps,
+            nvfp4_forward_quant_warps=forward_quant_warps,
         )
+        if format is NVFP4:
+            dispatch_quant_groups = max(
+                dispatch_quant_groups,
+                forward_quant_warps // (nvfp4_row_quant_warps or producer_group_warps),
+            )
         unpadded_config = config
         # Last, so the padding never costs an operand stage or a wider epilogue.
         config = _pad_chunked_mega_combine_tile(

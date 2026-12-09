@@ -1305,6 +1305,51 @@ class DistMoeConfigTest(unittest.TestCase):
             (2, 4, 6),
         )
 
+    def test_nvfp4_mega_inference_warp_role_policy(self) -> None:
+        """Rebalance B384-class decode roles without changing CTA warps."""
+        select = chunked_mega_policy_impl._nvfp4_h2_heavy_warp_roles
+        common = {
+            "format": chunked_mega_kernel_impl.NVFP4,
+            "high_throughput": True,
+            "wide_row_quant": False,
+            "row_quant_warps": 1,
+            "routed_rows_per_group": 96.0,
+            "use_four_over_six": True,
+            "interleaved_fc13": True,
+        }
+        roles = select(**common)
+        self.assertEqual(roles, (4, 2, 8))
+        assert roles is not None
+        dispatch_warps, epilogue_warpgroups, forward_quant_warps = roles
+        self.assertEqual(
+            dispatch_warps + 4 * epilogue_warpgroups + forward_quant_warps + 4,
+            8 + 4 * 2 + 4 + 4,
+        )
+        for override in (
+            {"format": chunked_mega_policy_impl.MXFP4},
+            {"high_throughput": False},
+            {"wide_row_quant": True},
+            {"row_quant_warps": 0},
+            {"routed_rows_per_group": 95.0},
+            {"routed_rows_per_group": 128.0},
+            {"routed_rows_per_group": None},
+            {"use_four_over_six": False},
+            {"interleaved_fc13": False},
+        ):
+            with self.subTest(override=override):
+                self.assertIsNone(select(**{**common, **override}))
+        self.assertEqual(
+            chunked_mega_kernel_impl._chunked_mega_producer_topology(
+                format=chunked_mega_kernel_impl.NVFP4,
+                dispatch_quant_warps=4,
+                nvfp4_high_throughput=True,
+                nvfp4_wide_row_quant=False,
+                nvfp4_row_quant_warps=1,
+                nvfp4_forward_quant_warps=8,
+            ),
+            (2, 2, 6),
+        )
+
     def test_mega_bprop_rejects_swap_ab_paged_scale_rows(self) -> None:
         """Mega DGRAD+WGRAD rejects SWAP_AB tiles with paged row scales.
 
