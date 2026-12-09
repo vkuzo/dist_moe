@@ -70,10 +70,10 @@ The following measurements use four NVIDIA B200 GPUs with expert parallelism
 of four, `D=2048`, `F=768`, 128 global experts, and top-k 8. `T` is the local
 token count on each rank. Values are maximum-rank CUDA-graph replay latency,
 reported as the median of five windows with 20 iterations per window. A
-positive delta means that NVFP4 is slower than BF16. The upstream baseline is
-revision `aebc6d1`; measurements were collected from fork revision `a57bfdf`.
-The BF16 column follows the upstream runtime path, while the NVFP4 training and
-policy changes are the fork paths described above.
+positive delta means that the corresponding NVFP4 mode is slower than BF16.
+The upstream baseline is revision `aebc6d1`; measurements were collected from
+fork revision `a57bfdf`. The BF16 column follows the upstream runtime path,
+while the NVFP4 training and policy changes are the fork paths described above.
 
 The training comparison measures one forward and backward using reusable
 prepared weights. NVFP4 uses the regular-layout Mega training pipeline, not
@@ -81,58 +81,46 @@ the inference-only interleaved weight layout. Refreshing the NVFP4 weight
 operands from BF16 is outside the iteration. The NVFP4 backward continues to
 use BF16 GEMMs.
 
-| Local `T` | BF16 forward + backward | NVFP4 Mega forward + BF16 backward | NVFP4 delta |
-| ---: | ---: | ---: | ---: |
-| 16 | 0.4381 ms | 0.5770 ms | +31.7% |
-| 32 | 0.4418 ms | 0.5796 ms | +31.2% |
-| 64 | 0.4495 ms | 0.5892 ms | +31.1% |
-| 128 | 0.4566 ms | 0.5939 ms | +30.1% |
-| 256 | 0.4793 ms | 0.5933 ms | +23.8% |
-| 512 | 0.5213 ms | 0.5975 ms | +14.6% |
-| 1,024 | 0.6243 ms | 0.7516 ms | +20.4% |
-| 2,048 | 0.9218 ms | 1.0845 ms | +17.6% |
-| 4,096 | 1.4966 ms | 1.7391 ms | +16.2% |
-| 8,192 | 2.6719 ms | 3.0593 ms | +14.5% |
-| 16,384 | 5.1195 ms | 5.7424 ms | +12.2% |
-| 32,768 | 10.1220 ms | 11.1511 ms | +10.2% |
+| Local `T` | BF16 forward + backward | NVFP4 Mega forward + BF16 backward | NVFP4 delta | Four-over-Six NVFP4 Mega + BF16 backward | Four-over-Six delta |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 0.4381 ms | 0.5770 ms | +31.7% | 0.5829 ms | +33.0% |
+| 32 | 0.4418 ms | 0.5796 ms | +31.2% | 0.5868 ms | +32.8% |
+| 64 | 0.4495 ms | 0.5892 ms | +31.1% | 0.5975 ms | +32.9% |
+| 128 | 0.4566 ms | 0.5939 ms | +30.1% | 0.6018 ms | +31.8% |
+| 256 | 0.4793 ms | 0.5933 ms | +23.8% | 0.5987 ms | +24.9% |
+| 512 | 0.5213 ms | 0.5975 ms | +14.6% | 0.6031 ms | +15.7% |
+| 1,024 | 0.6243 ms | 0.7516 ms | +20.4% | 0.7641 ms | +22.4% |
+| 2,048 | 0.9218 ms | 1.0845 ms | +17.6% | 1.1094 ms | +20.3% |
+| 4,096 | 1.4966 ms | 1.7391 ms | +16.2% | 1.7840 ms | +19.2% |
+| 8,192 | 2.6719 ms | 3.0593 ms | +14.5% | 3.1451 ms | +17.7% |
+| 16,384 | 5.1195 ms | 5.7424 ms | +12.2% | 5.9190 ms | +15.6% |
+| 32,768 | 10.1220 ms | 11.1511 ms | +10.2% | 11.5051 ms | +13.7% |
 
 The rollout comparison measures forward only. NVFP4 weight conversion is
 excluded: W13 uses the inference-only fused-SwiGLU interleaved layout, W2 is
-also prepared ahead of time, and both prepared operands are reused. These
-measurements use standard NVFP4 scaling (`use_four_over_six=False`).
+also prepared ahead of time, and both prepared operands are reused. The two
+NVFP4 modes differ only in whether Four-over-Six candidate selection is
+enabled.
 
-| Local `T` | BF16 forward | NVFP4 interleaved Mega forward | NVFP4 delta |
-| ---: | ---: | ---: | ---: |
-| 16 | 0.0872 ms | 0.0716 ms | -17.9% |
-| 32 | 0.0897 ms | 0.0708 ms | -21.1% |
-| 64 | 0.0926 ms | 0.0705 ms | -23.8% |
-| 128 | 0.0946 ms | 0.0704 ms | -25.6% |
-| 256 | 0.1091 ms | 0.0847 ms | -22.4% |
-| 512 | 0.1283 ms | 0.1156 ms | -9.9% |
-| 1,024 | 0.1749 ms | 0.1700 ms | -2.8% |
-| 2,048 | 0.2889 ms | 0.2770 ms | -4.1% |
-| 4,096 | 0.5032 ms | 0.4753 ms | -5.5% |
-| 8,192 | 0.8843 ms | 0.8612 ms | -2.6% |
-| 16,384 | 1.7157 ms | 1.6424 ms | -4.3% |
-| 32,768 | 3.3455 ms | 3.6088 ms | +7.9% |
+| Local `T` | BF16 forward | NVFP4 interleaved Mega forward | NVFP4 delta | Four-over-Six NVFP4 Mega forward | Four-over-Six delta |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 0.0872 ms | 0.0716 ms | -17.9% | 0.0728 ms | -16.5% |
+| 32 | 0.0897 ms | 0.0708 ms | -21.1% | 0.0738 ms | -17.7% |
+| 64 | 0.0926 ms | 0.0705 ms | -23.8% | 0.0741 ms | -20.0% |
+| 128 | 0.0946 ms | 0.0704 ms | -25.6% | 0.0733 ms | -22.6% |
+| 256 | 0.1091 ms | 0.0847 ms | -22.4% | 0.0906 ms | -16.9% |
+| 512 | 0.1283 ms | 0.1156 ms | -9.9% | 0.1204 ms | -6.2% |
+| 1,024 | 0.1749 ms | 0.1700 ms | -2.8% | 0.1814 ms | +3.7% |
+| 2,048 | 0.2889 ms | 0.2770 ms | -4.1% | 0.2942 ms | +1.8% |
+| 4,096 | 0.5032 ms | 0.4753 ms | -5.5% | 0.5133 ms | +2.0% |
+| 8,192 | 0.8843 ms | 0.8612 ms | -2.6% | 0.9340 ms | +5.6% |
+| 16,384 | 1.7157 ms | 1.6424 ms | -4.3% | 1.7959 ms | +4.7% |
+| 32,768 | 3.3455 ms | 3.6088 ms | +7.9% | 3.9223 ms | +17.2% |
 
-The `T=256` point estimates 64 routed rows per local expert and therefore
-selects the fork's one-warp-per-H2-row producer. The other tabulated token
-counts lie outside its 64--96-row selection band. Forward-only execution does
-not materialize the H2 Q-DQ operand used by the BF16 backward.
-
-The optional Four-over-Six recipe changes activation and weight candidate
-selection without adding a kernel launch. The following balanced-decode sweep
-isolates its runtime cost against standard NVFP4. It uses the same four-GPU
-shape and timing protocol as above; eager and CUDA-graph outputs were bitwise
-equal within each mode.
-
-| Local `T` | Estimated rows / local expert | Standard NVFP4 | Four-over-Six | Four-over-Six delta |
-| ---: | ---: | ---: | ---: | ---: |
-| 128 | 32 | 0.0702 ms | 0.0725 ms | +3.3% |
-| 256 | 64 | 0.0846 ms | 0.0910 ms | +7.5% |
-| 384 | 96 | 0.0987 ms | 0.1031 ms | +4.5% |
-| 512 | 128 | 0.1156 ms | 0.1201 ms | +4.0% |
+The `T=256` points estimate 64 routed rows per local expert and therefore
+select the fork's one-warp-per-H2-row producer in both NVFP4 modes. The other
+tabulated token counts lie outside its 64--96-row selection band. Forward-only
+execution does not materialize the H2 Q-DQ operand used by the BF16 backward.
 
 ## Four-GPU T=4,096 Mega Training Breakdown
 
