@@ -126,10 +126,11 @@ execution does not materialize the H2 Q-DQ operand used by the BF16 backward.
 
 This full-save breakdown uses four NVIDIA B200 GPUs, expert parallelism of
 four, local `T=4096`, `D=2048`, `F=768`, 128 global experts, top-k 8, CUDA
-graphs, regular-layout prepared weights, and standard NVFP4 scaling
-(`use_four_over_six=False`). The recorded prepared-weight direct measurements
-are 1.4966 ms for BF16 forward + backward and 1.7391 ms for NVFP4 Mega
-forward plus BF16 backward, a 242.5 us or 16.2% NVFP4 regression.
+graphs, and regular-layout prepared weights. The recorded prepared-weight
+direct measurements are 1.4966 ms for BF16 forward + backward, 1.7391 ms for
+standard NVFP4 Mega forward plus BF16 backward, and 1.7840 ms with
+Four-over-Six. The NVFP4 regressions are respectively 242.5 us or 16.2% and
+287.4 us or 19.2%.
 
 The phase measurements below are from one representative profiled CUDA-graph
 replay on rank zero; a separate ten-replay profile confirmed the kernel names
@@ -141,38 +142,40 @@ rather than the maximum across ranks.
 
 ### Forward, excluding weight preparation
 
-| Step | BF16 | NVFP4 Mega |
-| --- | ---: | ---: |
-| Input publication / NVFP4 quant | 6.5 us | 8.3 us |
-| Routing, planning, and kernel preparation | 38.0 us | 39.9 us |
-| BF16 W13 stage | 282.6 us | - |
-| Persistent Mega forward | - | 543.2 us |
-| BF16 W2 stage + combine | 160.1 us | - |
-| Dequant/save gathered X | - | 60.6 us |
-| Postprocess | 46.7 us | 49.3 us |
-| **Total** | **533.9 us** | **701.2 us** |
+| Step | BF16 | NVFP4 Mega | Four-over-Six NVFP4 Mega |
+| --- | ---: | ---: | ---: |
+| Input publication / NVFP4 quant | 6.5 us | 8.3 us | 11.2 us |
+| Routing, planning, and kernel preparation | 38.0 us | 39.9 us | 39.9 us |
+| BF16 W13 stage | 282.6 us | - | - |
+| Persistent Mega forward | - | 543.2 us | 568.2 us |
+| BF16 W2 stage + combine | 160.1 us | - | - |
+| Dequant/save gathered X | - | 60.6 us | 51.9 us |
+| Postprocess | 46.7 us | 49.3 us | 58.8 us |
+| **Total** | **533.9 us** | **701.2 us** | **730.0 us** |
 
 The persistent Mega forward is one kernel that performs peer gather, W13,
-SwiGLU quantization, W2, and peer scatter. NVFP4 Mega forward is 167.4 us
-slower in summed rank-zero kernel time.
+SwiGLU quantization, W2, and peer scatter. Standard NVFP4 Mega forward is
+167.4 us slower than BF16 in summed rank-zero kernel time; Four-over-Six is
+196.1 us slower.
 
 ### Backward, excluding weight preparation
 
-| Step | BF16 | NVFP4 Mega |
-| --- | ---: | ---: |
-| Planning/recompute scaffolding | 25.5 us | 34.1 us |
-| Reconstruct H2 | 50.6 us | 50.6 us |
-| Gradient routing/scaling | 51.5 us | 58.1 us |
-| Weight dequant for BF16 GEMMs | - | 67.9 us |
-| All DGRAD/WGRAD kernels + output clears | 793.1 us | 793.5 us |
-| Score gradient | 29.9 us | 29.2 us |
-| **Total** | **950.5 us** | **1033.4 us** |
+| Step | BF16 | NVFP4 Mega | Four-over-Six NVFP4 Mega |
+| --- | ---: | ---: | ---: |
+| Planning/recompute scaffolding | 25.5 us | 34.1 us | 37.4 us |
+| Reconstruct H2 | 50.6 us | 50.6 us | 64.2 us |
+| Gradient routing/scaling | 51.5 us | 58.1 us | 58.2 us |
+| Weight dequant for BF16 GEMMs | - | 67.9 us | 68.3 us |
+| All DGRAD/WGRAD kernels + output clears | 793.1 us | 793.5 us | 793.0 us |
+| Score gradient | 29.9 us | 29.2 us | 33.7 us |
+| **Total** | **950.5 us** | **1033.4 us** | **1054.8 us** |
 
-Current NVFP4 backward is 82.9 us, or 8.7%, slower in summed rank-zero
-kernel time. There is no standalone H2 dequantization launch. In recompute,
-the SwiGLU/W2 producer writes packed H2 for the unchanged NVFP4 W2 GEMM and
-decodes the same register-resident qdata and E4M3 scale into BF16 H2 for
-backward. Full-save uses its existing direct BF16 Q-DQ producer.
+Standard NVFP4 backward is 82.9 us, or 8.7%, slower than BF16 in summed
+rank-zero kernel time; Four-over-Six is 104.3 us, or 11.0%, slower. There is
+no standalone H2 dequantization launch. In recompute, the SwiGLU/W2 producer
+writes packed H2 for the unchanged NVFP4 W2 GEMM and decodes the same
+register-resident qdata and E4M3 scale into BF16 H2 for backward. Full-save
+uses its existing direct BF16 Q-DQ producer.
 
 The weight-decoder measurement includes both W13 and W2. On the same B200,
 isolated CUDA-graph measurements show the following effective bandwidth,
