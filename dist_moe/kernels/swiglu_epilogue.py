@@ -7,7 +7,12 @@
 import cutlass
 import cutlass.cute as cute
 
-from ..formats import SWIGLU_CLAMP_ALPHA_DEFAULT, SWIGLU_CLAMP_LIMIT_DEFAULT
+from ..formats import (
+    SITU_GLU_GATE_BETA_DEFAULT,
+    SITU_GLU_UP_BETA_DEFAULT,
+    SWIGLU_CLAMP_ALPHA_DEFAULT,
+    SWIGLU_CLAMP_LIMIT_DEFAULT,
+)
 from ._grouped_gemm_config import (
     BLOCKSCALED_SWIZZLE_GROUP_SIZE,
 )
@@ -31,6 +36,7 @@ from .blockscaled_quantization_common import (
     _load_tensor_row_as_b16x2,
     _mul_f32x2,
     _sigmoid_f32,
+    _situ_glu_fwd_f32,
     _swiglu_clamped_fwd_f32,
 )
 from .grouped_gemm_kernel import (
@@ -40,6 +46,7 @@ from .grouped_gemm_kernel import (
 from .params import (
     DispatchQuantSync,
 )
+from .swiglu_fragment import _SIGMOID_BATCH, _swiglu_words
 from .tile_scheduler import blockscaled_scale_row_start
 
 # Staged uses two lanes per MX scale block; Mega keeps the lower-pressure fragment.
@@ -103,6 +110,9 @@ def _load_interleaved_swiglu_values(
     clamped: cutlass.Constexpr[bool],
     alpha: cutlass.Constexpr[float],
     limit: cutlass.Constexpr[float],
+    situ_glu: cutlass.Constexpr[bool],
+    situ_glu_gate_beta: cutlass.Constexpr[float],
+    situ_glu_up_beta: cutlass.Constexpr[float],
     swizzle_group_size: cutlass.Constexpr[int],
     values_per_thread: cutlass.Constexpr[int],
 ) -> cute.Tensor:
@@ -140,6 +150,15 @@ def _load_interleaved_swiglu_values(
                 result = (
                     _swiglu_clamped_fwd_f32(gate[0], up[0], alpha, limit, fast_math),
                     _swiglu_clamped_fwd_f32(gate[1], up[1], alpha, limit, fast_math),
+                )
+            elif cutlass.const_expr(situ_glu):
+                result = (
+                    _situ_glu_fwd_f32(
+                        gate[0], up[0], situ_glu_gate_beta, situ_glu_up_beta, fast_math
+                    ),
+                    _situ_glu_fwd_f32(
+                        gate[1], up[1], situ_glu_gate_beta, situ_glu_up_beta, fast_math
+                    ),
                 )
             else:
                 sigmoid = (
@@ -182,6 +201,9 @@ def store_interleaved_swiglu_smem_tile(
     clamped: cutlass.Constexpr[bool] = False,
     alpha: cutlass.Constexpr[float] = SWIGLU_CLAMP_ALPHA_DEFAULT,
     limit: cutlass.Constexpr[float] = SWIGLU_CLAMP_LIMIT_DEFAULT,
+    situ_glu: cutlass.Constexpr[bool] = False,
+    situ_glu_gate_beta: cutlass.Constexpr[float] = SITU_GLU_GATE_BETA_DEFAULT,
+    situ_glu_up_beta: cutlass.Constexpr[float] = SITU_GLU_UP_BETA_DEFAULT,
 ) -> None:
     packed_words: cutlass.Constexpr[int] = swizzle_group_size // 2
     epi_m: cutlass.Constexpr[int] = cute.size(sC_stage.shape, mode=[0])
@@ -193,12 +215,31 @@ def store_interleaved_swiglu_smem_tile(
         )
     groups_per_row: cutlass.Constexpr[int] = epi_n // (2 * swizzle_group_size)
     total_groups: cutlass.Constexpr[int] = epi_m * groups_per_row
+    # Each group of 16 gate/up values goes to 2 threads, 8 values each, so a
+    # thread runs one batched sigmoid of 8 (default variant) instead of 16
+    # sigmoids in sequence.
+    # Block-scaled callers (groups of 8) and SiTU-GLU keep 1 thread per group:
+    # the batched branch computes SwiGLU only. The batched sigmoid votes across
+    # the warp, so it needs whole warps.
+    items_per_group: cutlass.Constexpr[int] = (
+        2
+        if swizzle_group_size == 2 * _SIGMOID_BATCH
+        and not situ_glu
+        and (2 * total_groups) % 32 == 0
+        and epilogue_threads % 32 == 0
+        else 1
+    )
+    total_items: cutlass.Constexpr[int] = total_groups * items_per_group
+    chunk_words: cutlass.Constexpr[int] = _SIGMOID_BATCH // 2
     passes: cutlass.Constexpr[int] = (
-        total_groups + epilogue_threads - 1
+        total_items + epilogue_threads - 1
     ) // epilogue_threads
     for work_pass in cutlass.range_constexpr(passes):
-        group_linear = tidx + cutlass.Int32(work_pass * epilogue_threads)
-        if group_linear < cutlass.Int32(total_groups):
+        item = tidx + cutlass.Int32(work_pass * epilogue_threads)
+        if item < cutlass.Int32(total_items):
+            group_linear = item
+            if cutlass.const_expr(items_per_group == 2):
+                group_linear = item // cutlass.Int32(2)
             local_row, local_group, row_in_group, input_col = (
                 _interleaved_swiglu_tile_coordinates(
                     group_linear,
@@ -221,9 +262,48 @@ def store_interleaved_swiglu_smem_tile(
                     swizzle_group_size,
                 )
             )
-            if (row_in_group < m_size) and (
+            stored = (row_in_group < m_size) and (
                 input_col + cutlass.Int32(2 * swizzle_group_size) <= n_size
-            ):
+            )
+            if cutlass.const_expr(items_per_group == 2):
+                # This thread's 8 gate and 8 up values as `[gate | up]` b16x2
+                # words. Rows not stored compute on zeros (no slow sigmoid path).
+                chunk_idx = item % cutlass.Int32(2)
+                gate_col = local_group * cutlass.Int32(
+                    2 * swizzle_group_size
+                ) + chunk_idx * cutlass.Int32(_SIGMOID_BATCH)
+                words = cute.make_rmem_tensor((chunk_words, 2), cutlass.Int32)
+                words.fill(0)
+                if stored:
+                    for half in cutlass.range_constexpr(2):
+                        _load_tensor_row_as_b16x2(
+                            sC_stage,
+                            local_row,
+                            gate_col + cutlass.Int32(half * swizzle_group_size),
+                            words[None, half],
+                            _SIGMOID_BATCH,
+                            sC_stage.element_type,
+                        )
+                batch_words = cute.make_rmem_tensor(chunk_words, cutlass.Uint32)
+                _swiglu_words(
+                    words,
+                    batch_words,
+                    fast_math=fast_math,
+                    clamped=clamped,
+                    alpha=alpha,
+                    limit=limit,
+                    dtype=sC_stage.element_type,
+                )
+                if stored:
+                    _copy_store_u32_words(
+                        m_output_words,
+                        cutlass.Int64(cm_start + row_in_group),
+                        input_col // cutlass.Int32(4)
+                        + chunk_idx * cutlass.Int32(chunk_words),
+                        batch_words,
+                        chunk_words,
+                    )
+            elif stored:
                 vals = _load_interleaved_swiglu_values(
                     sC_stage,
                     local_row,
@@ -232,6 +312,9 @@ def store_interleaved_swiglu_smem_tile(
                     clamped,
                     alpha,
                     limit,
+                    situ_glu,
+                    situ_glu_gate_beta,
+                    situ_glu_up_beta,
                     swizzle_group_size,
                     swizzle_group_size,
                 )
@@ -278,6 +361,9 @@ def store_interleaved_swiglu_epilogue(
     clamped: cutlass.Constexpr[bool],
     alpha: cutlass.Constexpr[float],
     limit: cutlass.Constexpr[float],
+    situ_glu: cutlass.Constexpr[bool],
+    situ_glu_gate_beta: cutlass.Constexpr[float],
+    situ_glu_up_beta: cutlass.Constexpr[float],
     swap_ab: cutlass.Constexpr[bool],
 ) -> None:
     # Under SWAP_AB the feature axis becomes the output column axis, and the
@@ -312,6 +398,9 @@ def store_interleaved_swiglu_epilogue(
             clamped=clamped,
             alpha=alpha,
             limit=limit,
+            situ_glu=situ_glu,
+            situ_glu_gate_beta=situ_glu_gate_beta,
+            situ_glu_up_beta=situ_glu_up_beta,
             swizzle_group_size=BLOCKSCALED_SWIZZLE_GROUP_SIZE,
         )
     else:
@@ -340,6 +429,9 @@ def store_interleaved_swiglu_epilogue(
             clamped=clamped,
             alpha=alpha,
             limit=limit,
+            situ_glu=situ_glu,
+            situ_glu_gate_beta=situ_glu_gate_beta,
+            situ_glu_up_beta=situ_glu_up_beta,
             swizzle_group_size=BLOCKSCALED_SWIZZLE_GROUP_SIZE,
         )
 
@@ -372,6 +464,9 @@ def quantize_interleaved_swiglu_mx_smem_tile(
     clamped: cutlass.Constexpr[bool],
     alpha: cutlass.Constexpr[float],
     limit: cutlass.Constexpr[float],
+    situ_glu: cutlass.Constexpr[bool],
+    situ_glu_gate_beta: cutlass.Constexpr[float],
+    situ_glu_up_beta: cutlass.Constexpr[float],
     format_id: cutlass.Constexpr[int],
     qdata_elems_per_word: cutlass.Constexpr[int],
     values_per_thread: cutlass.Constexpr[int],
@@ -441,6 +536,9 @@ def quantize_interleaved_swiglu_mx_smem_tile(
                     clamped,
                     alpha,
                     limit,
+                    situ_glu,
+                    situ_glu_gate_beta,
+                    situ_glu_up_beta,
                     BLOCKSCALED_SWIZZLE_GROUP_SIZE,
                     values_per_thread,
                 )
@@ -529,6 +627,9 @@ def quantize_interleaved_swiglu_mx_epilogue(
     clamped: cutlass.Constexpr[bool],
     alpha: cutlass.Constexpr[float],
     limit: cutlass.Constexpr[float],
+    situ_glu: cutlass.Constexpr[bool],
+    situ_glu_gate_beta: cutlass.Constexpr[float],
+    situ_glu_up_beta: cutlass.Constexpr[float],
     format_id: cutlass.Constexpr[int],
     qdata_elems_per_word: cutlass.Constexpr[int],
     swap_ab: cutlass.Constexpr[bool],
@@ -569,6 +670,9 @@ def quantize_interleaved_swiglu_mx_epilogue(
             clamped=clamped,
             alpha=alpha,
             limit=limit,
+            situ_glu=situ_glu,
+            situ_glu_gate_beta=situ_glu_gate_beta,
+            situ_glu_up_beta=situ_glu_up_beta,
             format_id=format_id,
             qdata_elems_per_word=qdata_elems_per_word,
             values_per_thread=values_per_thread,
@@ -602,6 +706,9 @@ def quantize_interleaved_swiglu_mx_epilogue(
             clamped=clamped,
             alpha=alpha,
             limit=limit,
+            situ_glu=situ_glu,
+            situ_glu_gate_beta=situ_glu_gate_beta,
+            situ_glu_up_beta=situ_glu_up_beta,
             format_id=format_id,
             qdata_elems_per_word=qdata_elems_per_word,
             values_per_thread=values_per_thread,
@@ -706,6 +813,9 @@ def blockscaled_epilog_postprocess_store(
     clamped: cutlass.Constexpr[bool],
     alpha: cutlass.Constexpr[float],
     limit: cutlass.Constexpr[float],
+    situ_glu: cutlass.Constexpr[bool],
+    situ_glu_gate_beta: cutlass.Constexpr[float],
+    situ_glu_up_beta: cutlass.Constexpr[float],
     swap_ab: cutlass.Constexpr[bool],
     format_id: cutlass.Constexpr[int],
     qdata_elems_per_word: cutlass.Constexpr[int],
@@ -751,6 +861,9 @@ def blockscaled_epilog_postprocess_store(
             clamped=clamped,
             alpha=alpha,
             limit=limit,
+            situ_glu=situ_glu,
+            situ_glu_gate_beta=situ_glu_gate_beta,
+            situ_glu_up_beta=situ_glu_up_beta,
             swap_ab=swap_ab,
         )
         return
@@ -784,6 +897,9 @@ def blockscaled_epilog_postprocess_store(
         clamped=clamped,
         alpha=alpha,
         limit=limit,
+        situ_glu=situ_glu,
+        situ_glu_gate_beta=situ_glu_gate_beta,
+        situ_glu_up_beta=situ_glu_up_beta,
         format_id=format_id,
         qdata_elems_per_word=qdata_elems_per_word,
         swap_ab=swap_ab,

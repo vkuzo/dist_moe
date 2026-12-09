@@ -12,6 +12,7 @@ saved-state, or backward-lifetime model.
 
 - [Scope](#scope)
 - [Persistent grouped GEMM](#persistent-grouped-gemm)
+- [Block-major weights](#block-major-weights)
 - [CTA roles](#cta-roles)
 - [SwiGLU](#swiglu)
 - [Launch policy](#launch-policy)
@@ -53,6 +54,39 @@ Host-side configuration chooses one- or two-CTA clusters, tile M/N/K, pipeline
 depth, epilogue subdivision, and static or dynamic scheduling. These choices
 are compile-time CuTe parameters and form a performance-sensitive
 specialization contract.
+
+DGRAD, WGRAD, two-CTA FPROP and padded FPROP patch the activation (A) TMA
+descriptor once per expert, after the previous expert's last load lands. One-CTA
+unpadded FPROP (A, or B when swapped) instead patches one descriptor per CTA over
+every expert's rows, and addresses expert `e` at row `sum(split_sizes[:e])`.
+That covers BF16 inference and training with a one-CTA
+`bf16_grouped_gemm_preset`. Decode tiles, whose consecutive tiles belong to
+different experts, skip the patch, the fence and the wait. A tile's last rows
+may then load the next expert's rows: each output row depends only on its own A
+row, and every epilogue stores only rows below that expert's `split_sizes[e]`.
+The descriptor extent is the exact row total, so TMA zero-fills past the last
+expert.
+
+<a id="block-major-weights"></a>
+## Block-major weights
+
+A B tile of a row-major `[N, K]` weight is `BLOCK_SIZE_N` strided 128-byte rows.
+`prepare_bf16_block_major_weight` copies each expert into `[K / 64, N, 64]`
+(`PreparedBf16Weight.block_major_data`), so a 64-wide K tile of all its rows is
+contiguous:
+
+```text
+row-major:    r0[0:64] r0[64:128] r1[0:64] r1[64:128] ...
+block-major:  r0[0:64] r1[0:64] ... r(N-1)[0:64] r0[64:128] r1[64:128] ...
+```
+
+`routed_experts` derives `block_major_weights` from the weight type and passes
+it to the registered operation and to the eager path alike. The FPROP dispatch
+and combine kernels view the weight operand (B, or A when swapped) as
+`(N, (64, K/64), G) : (64, (1, 64N), NK)`. The TMA atom and partitions are
+unchanged. Only BF16 inference supports it: DGRAD and WGRAD read the weights
+row-major, and the fused SwiGLU dispatch epilogue runs with it only for
+[interleaved W13](#interleaved-w13).
 
 <a id="cta-roles"></a>
 ## CTA roles
@@ -142,6 +176,17 @@ it only for a resolved compatible preset and without clip counters. Otherwise
 the Triton `swiglu_fwd` operates on the same H1/H2 offsets. Clip observation
 resets and accumulates its FP32 `[3]` counters in that standalone variant;
 it is not a capability of the native epilogue.
+
+<a id="interleaved-w13"></a>
+### Interleaved W13 (inference)
+
+With `prepare_bf16_block_major_weight(w13, fuse_swiglu=True)`, W13 itself stores
+gate and up rows in groups of 16, so a C staging tile already holds each gate
+column next to its up column. The dispatch epilogue then writes only `h2`,
+swapped or not: no `h1` store and no standalone SwiGLU. Each group of 16
+gate/up values is split over two threads, one batched sigmoid of 8 values each.
+It supports SwiGLU without clip counters. `should_fuse_bf16_swiglu` gives the
+hidden sizes where it pays.
 
 Forward fusion does not extend H2's lifetime. The planner always places it in
 shared scratch, while H1 may be saved in an activation slot. Backward therefore

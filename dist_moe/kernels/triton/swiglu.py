@@ -54,6 +54,7 @@ from ...formats import (
     SWIGLU_CLAMP_LIMIT_DEFAULT,
 )
 from .._environment import is_blackwell_gpu, num_sms_per_device
+from ..pdl import pdl_launch_kwargs, pdl_wait_then_release
 from .fp_math import sigmoid
 from .repr_utils import make_dtype_repr
 from .situ_glu import _situ_glu_bwd_gate, _situ_glu_bwd_up, _situ_glu_fwd
@@ -127,6 +128,7 @@ def _triton_swiglu_fwd(  # noqa: C901
     SITU_GLU: tl.constexpr,
     SITU_GLU_GATE_BETA: tl.constexpr,
     SITU_GLU_UP_BETA: tl.constexpr,
+    PDL: tl.constexpr,
 ):
     """Unified Triton kernel for SwiGLU forward pass with persistent kernel design.
 
@@ -140,6 +142,7 @@ def _triton_swiglu_fwd(  # noqa: C901
     When activation_buffer_ptr is not None, uses activation_buffer mode with pointer chasing.
     In activation_buffer mode, xy_offset_ptr and z_offset_ptr contain explicit byte offsets.
     """
+    pdl_wait_then_release(PDL)
     # Load conditional execution value (check happens after pointer setup)
     cond_val = 1  # Default: execute
     if conditional_execution_ptr is not None:
@@ -326,6 +329,7 @@ def swiglu_fwd(
     situ_glu: bool = False,
     situ_glu_gate_beta: float = SITU_GLU_GATE_BETA_DEFAULT,
     situ_glu_up_beta: float = SITU_GLU_UP_BETA_DEFAULT,
+    max_rows: int | None = None,
 ) -> torch.Tensor:
     """
     Fused silu and mul operations.
@@ -371,6 +375,9 @@ def swiglu_fwd(
         situ_glu: Whether to use bounded SiTU-GLU.
         situ_glu_gate_beta: Gate tanh bound for SiTU-GLU.
         situ_glu_up_beta: Up-projection tanh bound for SiTU-GLU.
+        max_rows: Optional host upper bound on the device row count in
+            activation_buffer mode. It sizes the launch grid, and rows past it
+            are never computed, so it must not be smaller than the row count.
 
     Returns:
         z: output tensor of shape (T, D), or z (z_offset) when activation_buffer is used.
@@ -458,8 +465,12 @@ def swiglu_fwd(
         T = 0  # Not used in activation_buffer mode, T comes from device tensor
 
         # Single kernel launch for activation_buffer mode
-        grid = (cta_cap, 1, 1)
         BLOCK_T, BLOCK_D, num_warps, d_tiles = _swiglu_fwd_tile(D)
+        # CTAs past the active tiles have none, so a host row bound caps the grid.
+        grid_ctas = cta_cap
+        if max_rows is not None:
+            grid_ctas = max(1, min(cta_cap, triton.cdiv(max_rows, BLOCK_T) * d_tiles))
+        grid = (grid_ctas, 1, 1)
         _triton_swiglu_fwd[grid](
             ptr_x=xy_offset,
             stride_x_t=stride_xy_t,
@@ -490,6 +501,7 @@ def swiglu_fwd(
             SITU_GLU=situ_glu,
             SITU_GLU_GATE_BETA=situ_glu_gate_beta,
             SITU_GLU_UP_BETA=situ_glu_up_beta,
+            **pdl_launch_kwargs(),
         )
 
         return z_offset
@@ -561,6 +573,7 @@ def swiglu_fwd(
             SITU_GLU=situ_glu,
             SITU_GLU_GATE_BETA=situ_glu_gate_beta,
             SITU_GLU_UP_BETA=situ_glu_up_beta,
+            **pdl_launch_kwargs(),
         )
 
         return z

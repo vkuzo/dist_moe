@@ -31,6 +31,7 @@ from .._activation_buffer_planner_kernel import (
     MEMORY_ALIGNMENT as _ACTIVATION_BUFFER_ALIGNMENT,
 )
 from ..formats import (
+    BLOCK_MAJOR_K,
     canonical_swiglu_clamp,
     SWIGLU_CLAMP_ALPHA_DEFAULT,
     SWIGLU_CLAMP_LIMIT_DEFAULT,
@@ -99,6 +100,7 @@ from .grouped_gemm import (
 from .native_combine_swiglu import (
     native_swiglu_bwd_col_multiple,
 )
+from .pdl import pdl_enabled
 
 
 def from_dlpack(tensor: torch.Tensor, *, assumed_align: int):
@@ -244,6 +246,9 @@ def _get_dist_kernel(
     swiglu_limit: float = SWIGLU_CLAMP_LIMIT_DEFAULT,
     swiglu_emit_h2: bool = False,
     swiglu_emit_h1: bool = False,
+    use_pdl: bool = False,
+    block_major_weights: bool = False,
+    single_activation_tensormap: bool = False,
 ) -> DistGroupedGemmKernel:
     """Return a cached kernel with the exact scheduling and SwiGLU controls."""
     swiglu_clamped, swiglu_alpha, swiglu_limit = canonical_swiglu_clamp(
@@ -268,6 +273,9 @@ def _get_dist_kernel(
         swiglu_limit,
         swiglu_emit_h2,
         swiglu_emit_h1,
+        use_pdl,
+        block_major_weights,
+        single_activation_tensormap,
     )
     obj = _DIST_KERNEL_CACHE.get(key)
     if obj is None:
@@ -290,6 +298,9 @@ def _get_dist_kernel(
             swiglu_emit_h2=swiglu_emit_h2,
             swiglu_emit_h1=swiglu_emit_h1,
             gather_k_segments=gather_k_segments,
+            use_pdl=use_pdl,
+            block_major_weights=block_major_weights,
+            single_activation_tensormap=single_activation_tensormap,
         )
         _DIST_KERNEL_CACHE[key] = obj
     return obj
@@ -308,6 +319,73 @@ def allocate_decode_counter_storage(
 ) -> torch.Tensor:
     """Allocate counters that routing must clear before a BF16 decode launch."""
     return torch.empty(rows + num_groups + 2, dtype=torch.int32, device=device)
+
+
+# Smallest token tile of any config (BM, or BN when swap-AB puts the tokens on N),
+# so the counters of every activation-buffer launch fit.
+_MIN_ACTIVATION_BUFFER_TOKEN_TILE = min(
+    min(int(config["BLOCK_SIZE_M"]), int(config["BLOCK_SIZE_N"]))
+    for config in GROUPED_GEMM_CONFIGS.values()
+)
+
+
+def _activation_buffer_kernel_m(
+    *, buffer_bytes: int, row_elements: int, itemsize: int
+) -> int:
+    """Return how many rows fit the activation buffer. The launcher and the counter allocation share it.
+
+    dispatch row: input + output elements
+    combine row: input elements
+    """
+    return max(1, buffer_bytes // (row_elements * itemsize))
+
+
+def allocate_activation_buffer_counter_storage(
+    *, activation_buffer: torch.Tensor, w: torch.Tensor, is_dispatch: bool
+) -> torch.Tensor:
+    """Allocate the counters of one activation-buffer FPROP launch. Routing zeroes them.
+
+    Sized for the smallest token tile, so any config fits. ``_counter_workspace_splits``
+    gives two scalar counters plus one per M tile (full row tiles, plus one partial
+    tile per expert):
+        kernel_M 1000, 32-row tiles, 64 experts -> 1 + 1 + (ceil(1000 / 32) + 64) = 98 int32
+
+    Args:
+        activation_buffer: Byte buffer the launch reads and writes.
+        w: Expert weights ``[G, N, K]`` of the launch.
+        is_dispatch: Whether this is the W13 dispatch launch (else W2 combine).
+
+    Returns:
+        Uninitialized int32 counter storage for ``precleared_counter_storage``.
+    """
+    num_groups, out_dim, in_dim = w.shape
+    kernel_m = _activation_buffer_kernel_m(
+        buffer_bytes=activation_buffer.numel(),
+        row_elements=in_dim + out_dim if is_dispatch else in_dim,
+        itemsize=w.element_size(),
+    )
+    splits = _counter_workspace_splits(
+        kernel_m=kernel_m,
+        block_m=_MIN_ACTIVATION_BUFFER_TOKEN_TILE,
+        num_groups=num_groups,
+    )
+    return torch.empty(sum(splits), dtype=torch.int32, device=activation_buffer.device)
+
+
+def activation_buffer_counter_count(*, routed_rows: int, num_groups: int) -> int:
+    """Return how many leading counters a launch over ``routed_rows`` rows can touch.
+
+    A launch uses the two scalar counters and one per M tile of the rows it gets, so
+    routing zeroes only these. The storage itself is sized for the whole buffer:
+        4096 rows, 32-row tiles, 64 experts -> 1 + 1 + (4096 / 32 + 64) = 194
+    """
+    return sum(
+        _counter_workspace_splits(
+            kernel_m=routed_rows,
+            block_m=_MIN_ACTIVATION_BUFFER_TOKEN_TILE,
+            num_groups=num_groups,
+        )
+    )
 
 
 def _native_mega_counter_storage_splits(
@@ -424,6 +502,8 @@ def _fused_dist_grouped_gemm_impl(  # noqa: C901
     # DISPATCH_SWIGLU_FWD from natural (unswizzled) W13: also write the
     # natural h1 into `y` and return `(y, x_gathered)`.
     swiglu_emit_h1: bool = False,
+    # FPROP: `w` is a flat view of `PreparedBf16Weight.block_major_data`.
+    block_major_weights: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused-kernel impl: launches DistGroupedGemmKernel directly.
 
@@ -579,8 +659,11 @@ def _fused_dist_grouped_gemm_impl(  # noqa: C901
             gathered_offset_t = x_gathered
             # Kernel-M upper bound from buffer capacity; split_sizes
             # drives actual writes.
-            buffer_bytes = activation_buffer.numel()
-            max_GM = max(1, buffer_bytes // ((in_dim + out_dim) * ab_itemsize))
+            max_GM = _activation_buffer_kernel_m(
+                buffer_bytes=activation_buffer.numel(),
+                row_elements=in_dim + out_dim,
+                itemsize=ab_itemsize,
+            )
             kernel_M = max_GM
             # Typed views at offset 0; pointer is ignored at runtime
             # (descriptor is patched), shape/strides are honored.
@@ -612,8 +695,11 @@ def _fused_dist_grouped_gemm_impl(  # noqa: C901
                 "x must be int64[1] offset tensor in activation_buffer mode"
             )
             input_offset_t = x
-            buffer_bytes = activation_buffer.numel()
-            max_M = max(1, buffer_bytes // (in_dim * ab_itemsize))
+            max_M = _activation_buffer_kernel_m(
+                buffer_bytes=activation_buffer.numel(),
+                row_elements=in_dim,
+                itemsize=ab_itemsize,
+            )
             kernel_M = max_M
             a_input = activation_buffer.view(ab_dtype)[: max_M * in_dim].view(
                 max_M, in_dim
@@ -687,10 +773,19 @@ def _fused_dist_grouped_gemm_impl(  # noqa: C901
     swap_ab = (
         bool(kernel_override.SWAP_AB)
         if kernel_override is not None
-        else problem_type == _FPROP and is_dispatch and config_swap_ab
+        else problem_type == _FPROP and config_swap_ab
     )
-    if swap_ab and use_activation_buffer:
-        raise ValueError("distributed SWAP_AB does not support activation_buffer")
+    # The kernel rejects the other unsupported modes when it is built.
+    if block_major_weights and (
+        kernel_override is not None
+        or not w.is_contiguous()
+        or w.shape[2] % BLOCK_MAJOR_K != 0
+    ):
+        raise ValueError(
+            "block_major_weights needs no kernel override and contiguous weights "
+            f"whose K is a multiple of {BLOCK_MAJOR_K}: kernel_override="
+            f"{kernel_override}, contiguous={w.is_contiguous()}, shape={tuple(w.shape)}"
+        )
     if swiglu_emit_h1 and not _native_swiglu_fwd_config_is_compatible(
         config, out_dim // 2
     ):
@@ -712,6 +807,15 @@ def _fused_dist_grouped_gemm_impl(  # noqa: C901
     token_tile = int(cfg["BLOCK_SIZE_N"] if swap_ab else cfg["BLOCK_SIZE_M"])
     has_padded_activation = m_multiple_of is not None and not use_activation_buffer
     host_a_tensormap = has_padded_activation and not swap_ab
+    # Other launches keep a per-group A descriptor (the kernel rejects these).
+    single_activation_tensormap = problem_type == _FPROP and not (
+        host_a_tensormap or cfg["NUM_CTAS"] != 1
+    )
+    if swap_ab and use_activation_buffer and not single_activation_tensormap:
+        raise ValueError(
+            "distributed SWAP_AB with activation_buffer needs the single activation "
+            f"descriptor (1-CTA FPROP, no host A descriptor): config={config!r}"
+        )
     has_padding_sentinels = has_padding_sentinels or has_padded_activation
     if has_padded_activation and m_multiple_of % token_tile != 0:
         raise ValueError(
@@ -781,6 +885,9 @@ def _fused_dist_grouped_gemm_impl(  # noqa: C901
             swiglu_limit=swiglu_limit,
             swiglu_emit_h2=swiglu_emit_h2,
             swiglu_emit_h1=swiglu_emit_h1,
+            use_pdl=pdl_enabled(),
+            block_major_weights=block_major_weights,
+            single_activation_tensormap=single_activation_tensormap,
         )
     else:
         kernel = kernel_override
@@ -1028,6 +1135,9 @@ def _fused_dist_grouped_gemm_impl(  # noqa: C901
         kernel.swiglu_emit_h2,
         kernel.swiglu_emit_h1,
         kernel.GATHER_K_SEGMENTS,
+        kernel.use_pdl,
+        kernel.block_major_weights,
+        kernel.SINGLE_ACTIVATION_TENSORMAP,
     )
     # Kernel-logical axes depend on problem_type:
     #   FPROP: out=N_w, in=K_w    → kernel (kernel_M, N_w, K_w)
@@ -1184,6 +1294,8 @@ def dist_grouped_gemm_fprop_dispatch(
     swiglu_clamped: bool = False,
     swiglu_alpha: float = SWIGLU_CLAMP_ALPHA_DEFAULT,
     swiglu_limit: float = SWIGLU_CLAMP_LIMIT_DEFAULT,
+    block_major_weights: bool = False,
+    interleaved_fc13: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Distributed grouped GEMM fprop dispatch: gather A from peers, GEMM.
 
@@ -1197,9 +1309,11 @@ def dist_grouped_gemm_fprop_dispatch(
 
     When `activation_buffer` is provided, `y` and `x_gathered` must be
     int64[1] device tensors holding byte offsets into the buffer (kernel
-    patches TMA descriptors at runtime). The caller must pre-stage `x` to
-    symm-mem and barrier the EP group before this launch. Addresses must
-    be 128-byte aligned.
+    patches TMA descriptors at runtime). An unpadded 1-CTA launch patches the
+    activation descriptor (A, or B when swapped) once per CTA instead of once per
+    expert. Other launches keep per-expert descriptors. The caller must pre-stage
+    `x` to symm-mem and barrier the EP group before this launch. Addresses must be
+    128-byte aligned.
 
     In that mode `swiglu_h2` is also an int64[1] device byte offset. Existing
     context storage supplies all three disjoint packed destinations: y has
@@ -1208,6 +1322,15 @@ def dist_grouped_gemm_fprop_dispatch(
     keeps standalone SwiGLU when clip counters are required; this launcher
     never silently substitutes another variant. Weight and expert-output
     processing remain outside this boundary.
+
+    `precleared_counter_storage`, when given, holds int32 counters the caller
+    zeroed before this launch (`allocate_activation_buffer_counter_storage`).
+    The launch then skips its own memset.
+
+    `block_major_weights`: `w` is a flat view of
+    `PreparedBf16Weight.block_major_data` (`prepare_bf16_block_major_weight`).
+    With `interleaved_fc13` (W13 rows in gate/up groups of 16), `swiglu_h2` is
+    written and `y` is not.
 
     Returns: (y_out, x_out), or the original (y_offset, x_gathered_offset)
     tensors when activation_buffer is provided.
@@ -1243,11 +1366,12 @@ def dist_grouped_gemm_fprop_dispatch(
         precleared_counter_storage=precleared_counter_storage,
         m_multiple_of=m_multiple_of,
         swiglu_output=swiglu_h2,
-        swiglu_emit_h1=emit_swiglu,
+        swiglu_emit_h1=emit_swiglu and not interleaved_fc13,
         swiglu_fast_math=emit_swiglu and swiglu_fast_math,
         swiglu_clamped=emit_swiglu and swiglu_clamped,
         swiglu_alpha=swiglu_alpha,
         swiglu_limit=swiglu_limit,
+        block_major_weights=block_major_weights,
     )
 
 
@@ -1525,6 +1649,7 @@ def dist_grouped_gemm_fprop_combine(
     precleared_counter_storage: torch.Tensor | None = None,
     m_multiple_of: int | None = None,
     pre_shuffled_rows: bool = False,
+    block_major_weights: bool = False,
 ) -> torch.Tensor:
     """Distributed grouped GEMM forward combine: fused GEMM + scatter.
 
@@ -1532,8 +1657,12 @@ def dist_grouped_gemm_fprop_combine(
     GEMM outputs in via `scatter_ptrs`).
 
     When `activation_buffer` is provided, `x` is an int64[1] byte-offset
-    tensor; kernel patches its A-tensor TMA descriptor at runtime.
+    tensor. The kernel patches its A-tensor TMA descriptor at runtime, once per
+    CTA under the dispatch launch's rule.
     Addresses must be 128-byte aligned.
+
+    `precleared_counter_storage` and `block_major_weights` follow the dispatch
+    launch's contract.
 
     The caller owns all peer synchronization.
     """
@@ -1566,6 +1695,7 @@ def dist_grouped_gemm_fprop_combine(
         pre_shuffled_rows=pre_shuffled_rows,
         precleared_counter_storage=precleared_counter_storage,
         m_multiple_of=m_multiple_of,
+        block_major_weights=block_major_weights,
     )
     return symm_mem_buffer.local()
 

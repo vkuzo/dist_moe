@@ -16,6 +16,7 @@ entry points, buffer bookkeeping, and validation live in
 import triton
 import triton.language as tl
 
+from ..pdl import pdl_wait_then_release
 from .comm_utils import (
     get_flat_tid,
     sync_threads,
@@ -81,7 +82,10 @@ def _triton_clear_decode_routing_state(
     counter_workspace_1_size,
     COPY_EXPERT_IDS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    COUNTER_STRIDE: tl.constexpr,
+    PDL: tl.constexpr,
 ):
+    pdl_wait_then_release(PDL)
     offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     if COPY_EXPERT_IDS:
         token_offsets = offsets // topk
@@ -99,7 +103,9 @@ def _triton_clear_decode_routing_state(
         )
     tl.store(fwd_gather_ptrs_ptr + offsets, 0, mask=offsets < ptrs_size)
     tl.store(scatter_ptrs_ptr + offsets, 0, mask=offsets < ptrs_size)
-    tl.store(expert_counters_ptr + offsets, 0, mask=offsets < num_experts)
+    tl.store(
+        expert_counters_ptr + offsets * COUNTER_STRIDE, 0, mask=offsets < num_experts
+    )
     tl.store(
         num_tokens_per_local_experts_ptr + offsets,
         0,
@@ -144,7 +150,7 @@ def _decode_routing_arrive_and_wait(completed_ctas_ptr, world_size):
     )
 
 
-@triton.jit(do_not_specialize=["local_rank", "num_tokens"])
+@triton.jit(do_not_specialize=["local_rank", "num_tokens", "num_chunks"])
 def _triton_decode_dispatch_routing(
     routing_buffer_ptrs,
     gather_buffer_ptrs,
@@ -171,20 +177,34 @@ def _triton_decode_dispatch_routing(
     BLOCK_EXPERTS: tl.constexpr,
     BLOCK_LOCAL_EXPERTS: tl.constexpr,
     BLOCK_WORLD_SIZE: tl.constexpr,
+    num_chunks,
+    COUNTER_STRIDE: tl.constexpr,
+    PDL: tl.constexpr,
+    LOAD_EXPERT_IDS_FIRST: tl.constexpr,
 ):
-    source_rank = tl.program_id(0)
-    _trap_if_peer_token_counts_differ(
-        routing_buffer_ptrs,
-        num_tokens,
-        world_size,
-        BLOCK_WORLD_SIZE,
-    )
-    slot_offsets = tl.arange(0, BLOCK_SLOTS)
+    pdl_wait_then_release(PDL)
+    # One CTA per (source rank, chunk of BLOCK_SLOTS route slots).
+    pid = tl.program_id(0)
+    source_rank = pid // num_chunks
+    chunk = pid % num_chunks
+    # The launch picks where the peer token-count check runs: here, or after the
+    # source rank's expert-ID load (LOAD_EXPERT_IDS_FIRST) so the two peer reads
+    # overlap. Either way it runs before any use of the IDs.
+    if not LOAD_EXPERT_IDS_FIRST:
+        _trap_if_peer_token_counts_differ(
+            routing_buffer_ptrs,
+            num_tokens,
+            world_size,
+            BLOCK_WORLD_SIZE,
+        )
+    slot_offsets = chunk * BLOCK_SLOTS + tl.arange(0, BLOCK_SLOTS)
     valid_slots = slot_offsets < num_tokens * topk
 
-    routing_buffer_ptrs = routing_buffer_ptrs.to(tl.pointer_type(tl.uint64))
+    # When the IDs load before the check, this rank's count bounds the load and the
+    # routing buffers are symmetric, so a mismatched peer can't make it fault.
     routing_buffer_addr = (
-        tl.load(routing_buffer_ptrs + source_rank) + routing_header_size_bytes
+        tl.load(routing_buffer_ptrs.to(tl.pointer_type(tl.uint64)) + source_rank)
+        + routing_header_size_bytes
     )
     routing_buffer_ptr = routing_buffer_addr.to(tl.pointer_type(tl.int16))
     expert_ids = tl.load(
@@ -192,9 +212,16 @@ def _triton_decode_dispatch_routing(
         mask=valid_slots,
         other=-1,
     ).to(tl.int32)
+    if LOAD_EXPERT_IDS_FIRST:
+        _trap_if_peer_token_counts_differ(
+            routing_buffer_ptrs,
+            num_tokens,
+            world_size,
+            BLOCK_WORLD_SIZE,
+        )
     valid_experts = valid_slots & (expert_ids >= 0) & (expert_ids < num_experts)
     expert_slots = tl.atomic_add(
-        expert_counters_ptr + expert_ids,
+        expert_counters_ptr + expert_ids * COUNTER_STRIDE,
         1,
         mask=valid_experts,
         sem="relaxed",
@@ -203,12 +230,12 @@ def _triton_decode_dispatch_routing(
 
     sync_threads()
     if get_flat_tid() == 0:
-        _decode_routing_arrive_and_wait(completed_ctas_ptr, world_size)
+        _decode_routing_arrive_and_wait(completed_ctas_ptr, world_size * num_chunks)
     sync_threads()
 
     all_expert_ids = tl.arange(0, BLOCK_EXPERTS)
     expert_counts = tl.load(
-        expert_counters_ptr + all_expert_ids,
+        expert_counters_ptr + all_expert_ids * COUNTER_STRIDE,
         mask=all_expert_ids < num_experts,
         other=0,
     )
@@ -220,7 +247,7 @@ def _triton_decode_dispatch_routing(
     local_expert_start = local_rank * num_local_experts
     local_expert_ids = tl.arange(0, BLOCK_LOCAL_EXPERTS)
     local_expert_counts = tl.load(
-        expert_counters_ptr + local_expert_start + local_expert_ids,
+        expert_counters_ptr + (local_expert_start + local_expert_ids) * COUNTER_STRIDE,
         mask=local_expert_ids < num_local_experts,
         other=0,
     )
@@ -231,7 +258,7 @@ def _triton_decode_dispatch_routing(
     else:
         padded_local_expert_counts = local_expert_counts
 
-    if source_rank == 0:
+    if pid == 0:
         if has_max_num_recv_tokens:
             total_stored_tokens = tl.sum(
                 tl.where(
@@ -250,13 +277,21 @@ def _triton_decode_dispatch_routing(
             padded_local_expert_counts,
             mask=local_expert_ids < num_local_experts,
         )
-        counts_by_rank = tl.reshape(
-            padded_expert_counts,
-            (world_size, num_local_experts),
+        # Sum counts per owning rank. A reshape would need num_local_experts to be
+        # a power of two.
+        rank_ids = tl.arange(0, BLOCK_WORLD_SIZE)
+        expert_ranks = all_expert_ids // num_local_experts
+        rank_counts = tl.sum(
+            tl.where(
+                expert_ranks[None, :] == rank_ids[:, None],
+                padded_expert_counts[None, :],
+                0,
+            ),
+            axis=1,
         )
-        rank_counts = tl.sum(counts_by_rank, axis=1)
-        rank_ids = tl.arange(0, world_size)
-        tl.store(num_tokens_per_rank_ptr + rank_ids, rank_counts)
+        tl.store(
+            num_tokens_per_rank_ptr + rank_ids, rank_counts, mask=rank_ids < world_size
+        )
 
     local_expert_indices = expert_ids - local_expert_start
     routes_to_local_expert = (
@@ -264,13 +299,15 @@ def _triton_decode_dispatch_routing(
         & (local_expert_indices >= 0)
         & (local_expert_indices < num_local_experts)
     )
-    expert_prefixes = tl.sum(
-        tl.where(
-            local_expert_ids[None, :] < local_expert_indices[:, None],
-            padded_local_expert_counts[None, :],
-            0,
-        ),
-        axis=1,
+    # Each local expert's first row (exclusive prefix), then one lookup per slot.
+    # Non-local slots look up entry 0. The stores below mask them out.
+    local_expert_starts = (
+        tl.cumsum(padded_local_expert_counts, axis=0) - padded_local_expert_counts
+    )
+    expert_prefixes = tl.gather(
+        local_expert_starts,
+        tl.where(routes_to_local_expert, local_expert_indices, 0),
+        axis=0,
     )
     output_rows = expert_prefixes.to(tl.int64) + expert_slots.to(tl.int64)
 
@@ -283,15 +320,20 @@ def _triton_decode_dispatch_routing(
     scatter_addrs = (
         scatter_buffer_addr + slot_offsets.to(tl.int64) * scatter_stride_bytes
     )
+    stores_in_table = routes_to_local_expert
+    if has_max_num_recv_tokens:
+        # The pointer tables may hold only `max_num_recv_tokens` rows, and the
+        # capacity trap above is not ordered before these stores.
+        stores_in_table = stores_in_table & (output_rows < max_num_recv_tokens)
     tl.store(
         fwd_gather_ptrs_ptr + output_rows,
         fwd_gather_addrs,
-        mask=routes_to_local_expert,
+        mask=stores_in_table,
     )
     tl.store(
         scatter_ptrs_ptr + output_rows,
         scatter_addrs,
-        mask=routes_to_local_expert,
+        mask=stores_in_table,
     )
 
 

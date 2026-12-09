@@ -135,9 +135,9 @@ class ExecutionOptions:
             exposes that mutated destination, so WGRAD is not returned to
             autograd.
         validate_expert_ids: Whether routing publication checks every expert ID
-            is in ``[-1, num_experts)`` before routing. Training folds the check
-            into fused publication; inference performs an opt-in device check
-            before native publication. Violations device-trap.
+            is in ``[-1, num_experts)`` before routing. Every routing
+            publication, training and inference, folds the check into the
+            fused publisher. Violations device-trap.
         zero_out_padded_callback_inputs: Whether invalid route rows are zeroed
             before Python postprocess and observer callbacks. This is required
             when callbacks coexist with ``-1`` routes unless the caller
@@ -382,6 +382,44 @@ class PreparedWeight:
             global_scale_inv=self.global_scale_inv,
             interleaved_fc13=self._interleaved_fc13,
         )
+
+
+@dataclasses.dataclass(frozen=True, init=False)
+class PreparedBf16Weight:
+    """Caller-owned BF16 expert weight in the block-major inference layout.
+
+    Args:
+        block_major_data: Contiguous ``[E, K / 64, N, 64]`` BF16 storage. Element
+            ``(e, n, k)`` of the row-major ``[E, N, K]`` weight sits at
+            ``block_major_data[e, k // 64, n, k % 64]``.
+    """
+
+    block_major_data: torch.Tensor
+    _interleaved_fc13: bool = False
+
+    def __init__(self) -> None:
+        """Reject construction outside :func:`prepare_bf16_block_major_weight`.
+
+        Raises:
+            TypeError: Always. The factory validates the layout.
+        """
+        raise TypeError("use prepare_bf16_block_major_weight()")
+
+    @classmethod
+    def _create(
+        cls, *, block_major_data: torch.Tensor, interleaved_fc13: bool = False
+    ) -> PreparedBf16Weight:
+        """Wrap block-major storage that the factory filled.
+
+        Args:
+            block_major_data: The ``[E, K / 64, N, 64]`` storage.
+            interleaved_fc13: Whether the W13 rows are in gate/up groups of 16,
+                for the fused SwiGLU dispatch epilogue.
+        """
+        prepared = object.__new__(cls)
+        object.__setattr__(prepared, "block_major_data", block_major_data)
+        object.__setattr__(prepared, "_interleaved_fc13", interleaved_fc13)
+        return prepared
 
 
 _DEFAULT_EXECUTION_OPTIONS = ExecutionOptions()

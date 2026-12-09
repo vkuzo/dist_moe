@@ -37,9 +37,9 @@ All supported modes work with non-strict `make_fx`, CUDA graphs, and optional
 VMM host-backed scratch. Training modes include forward and backward.
 
 The package also supports NVFP4 training and inference with native BF16 or
-prepared NVFP4 weights, prepared MXFP8 weights,
-device-selected activation slots, plain and clamped
-SwiGLU, BF16 SiTU-GLU, fused post-expert RMSNorm, clip statistics, and optional
+prepared NVFP4 weights, prepared MXFP8 weights, block-major BF16 inference
+weights, device-selected activation slots, plain and clamped SwiGLU, BF16 and
+MXFP8 E4M3 SiTU-GLU, fused post-expert RMSNorm, clip statistics, and optional
 in-place accumulation into standard `parameter.grad` buffers.
 
 <details>
@@ -333,8 +333,9 @@ the same public tensor and memory contracts. See
 
 ### SiTU-GLU
 
-Bounded SiTU-GLU is available for BF16 execution. Apply this fragment before
-calling `dist_moe.create_context()`:
+Bounded SiTU-GLU is available for BF16 and MXFP8 E4M3 execution, including both
+the staged and Mega MXFP8 pipelines. Apply this fragment before calling
+`dist_moe.create_context()`:
 
 ```python
 import dataclasses
@@ -342,17 +343,17 @@ import dataclasses
 config = dataclasses.replace(
     config,
     activation="situ_glu",
-    situ_glu_beta=4.0,
-    situ_glu_linear_beta=25.0,
+    situ_glu_gate_beta=4.0,
+    situ_glu_up_beta=25.0,
 )
 ```
 
 For gate value `g` and up-projection value `u`, the kernel evaluates
-`(situ_glu_beta * tanh(g / situ_glu_beta) * sigmoid(g)) *
-(situ_glu_linear_beta * tanh(u / situ_glu_linear_beta))` in FP32 and writes
-BF16 output. Forward, backward, and conditional forward recomputation use the
-same static bounds.
-Block-scaled SiTU-GLU is not yet supported.
+`(situ_glu_gate_beta * tanh(g / situ_glu_gate_beta) * sigmoid(g)) *
+(situ_glu_up_beta * tanh(u / situ_glu_up_beta))` in FP32. BF16 writes the
+activation directly; MXFP8 quantizes the result for W2. Forward, backward, and
+conditional forward recomputation use the same static bounds. Other block-scaled formats,
+including NVFP4, do not support SiTU-GLU.
 
 ### NVFP4
 
@@ -699,6 +700,39 @@ config = dataclasses.replace(
 
 See the precision-specific execution guides for the exact formula.
 
+### Block-major BF16 inference weights
+
+BF16 inference streams W13/W2 faster when each expert's `[N, K]` weight is
+stored as `[K / 64, N, 64]`. Prepare both weights once per load, pass the
+prepared pair to `routed_experts` on a BF16 inference context (see
+[Manage context lifetime](#manage-context-lifetime)), and refill the same
+storage after each weight update:
+
+```python
+# `inference_context` comes from Config(inference=True). It rejects inputs that
+# require grad, even under no_grad, so detach them.
+w13 = dist_moe.prepare_bf16_block_major_weight(w13_EFD)
+w2 = dist_moe.prepare_bf16_block_major_weight(w2_EDF)
+with torch.no_grad():
+    y_TD = dist_moe.routed_experts(
+        x_TD.detach(), ids_TK, scores_TK.detach(), w13, w2, inference_context
+    )
+dist_moe.prepare_bf16_block_major_weight(new_w13_EFD, out=w13)  # same address
+# Or refill 8 experts at a time, so only 8 new experts need to be in memory:
+dist_moe.prepare_bf16_block_major_weight(new_w13_EFD[8:16], out=w13, out_expert_start=8)
+```
+
+See [the BF16 kernel design](docs/bf16_kernel_design.md#block-major-weights).
+
+W13 can also interleave its gate and up rows so the dispatch GEMM writes the
+SwiGLU output itself. `should_fuse_bf16_swiglu` says when that pays: a hidden
+size of 4096 or more. SiTU-GLU and clip statistics are not supported with it:
+
+```python
+fuse = dist_moe.should_fuse_bf16_swiglu(hidden_dim, "swiglu")
+w13 = dist_moe.prepare_bf16_block_major_weight(w13_EFD, fuse_swiglu=fuse)
+```
+
 ### Clip statistics
 
 BF16 execution can rewrite caller-owned SwiGLU counters on every forward. The
@@ -768,7 +802,9 @@ device capacity may use host backing. See [VMM host-backed scratch](docs/vmm.md)
 | [`dist_moe.MemoryPlan`](docs/memory_planner.md) / [`dist_moe.plan_memory`](docs/memory_planner.md) | Immutable memory plan and pure planning function |
 | [`dist_moe.Context`](docs/bf16_execution.md) / [`dist_moe.create_context`](docs/bf16_execution.md) | Reusable distributed runtime state and collective factory |
 | [`dist_moe.PreparedWeight`](docs/mxfp8_execution.md) / [`dist_moe.prepare_block_scaled_weight`](docs/mxfp8_execution.md) | Caller-owned block-scaled weight storage and preparation |
+| [`dist_moe.PreparedBf16Weight`](docs/bf16_kernel_design.md#block-major-weights) / [`dist_moe.prepare_bf16_block_major_weight`](docs/bf16_kernel_design.md#block-major-weights) | Caller-owned block-major BF16 inference weight and preparation |
 | [`dist_moe.routed_experts`](docs/bf16_execution.md) | BF16/MXFP8/NVFP4 training or inference |
+| [`dist_moe.should_fuse_bf16_swiglu`](docs/bf16_kernel_design.md#interleaved-w13) | Whether BF16 inference should interleave W13 for the fused SwiGLU epilogue |
 | [`dist_moe.supports_fused_post_expert_rmsnorm`](docs/postprocess.md) | Query fused RMSNorm shape/dtype support |
 
 The API docstrings are authoritative for individual arguments and validation

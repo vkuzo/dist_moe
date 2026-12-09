@@ -10,15 +10,18 @@ import dataclasses
 import datetime
 import itertools
 import tempfile
+import threading
 import unittest
 import weakref
 from functools import partial, wraps
-from typing import Any, Callable, Literal
+from typing import Any, Callable, get_args, Literal
 from unittest import mock
 
 import dist_moe
 import dist_moe._blockscaled as blockscaled_impl
+import dist_moe._routing_metadata as routing_metadata_impl
 import dist_moe.api as api_impl
+import dist_moe.kernels.pdl as pdl_impl
 import pytest
 import torch
 import torch.distributed as dist
@@ -80,17 +83,21 @@ from dist_moe.formats import (
 )
 from dist_moe.kernels import (
     activation_buffer as kernel_activation_buffer,
+    blockscaled_config as blockscaled_config_impl,
     blockscaled_quantize as blockscaled_quantize_impl,
+    chunked_mega_blockscaled_grouped_gemm as chunked_mega_impl,
     chunked_mega_blockscaled_grouped_gemm_kernel as chunked_mega_kernel_impl,
     chunked_mega_blockscaled_policy as chunked_mega_policy_impl,
     config as grouped_gemm_config_impl,
     dist_grouped_gemm as dist_grouped_gemm_impl,
     grouped_gemm as grouped_gemm_impl,
     grouped_gemm_kernel as grouped_gemm_kernel_impl,
+    inference_config as inference_config_impl,
     mega_blockscaled_grouped_gemm as mega_impl,
 )
 from dist_moe.kernels.scale_factor_layout import natural_to_cublas_blocked
 from dist_moe.kernels.triton import swiglu as swiglu_impl
+from dist_moe.kernels.triton.broadcast_n_reduction import scale_and_sum
 from dist_moe.kernels.triton_quantization.blockscaled_quantize import (
     quantize_block_scaled as triton_quantize_block_scaled,
 )
@@ -593,8 +600,8 @@ def _reference_moe(
     swiglu_alpha: float = 1.702,
     swiglu_limit: float = 7.0,
     situ_glu: bool = False,
-    situ_glu_beta: float = 4.0,
-    situ_glu_linear_beta: float = 25.0,
+    situ_glu_gate_beta: float = 4.0,
+    situ_glu_up_beta: float = 25.0,
 ) -> torch.Tensor:
     """Evaluate a small routed MoE with ordinary PyTorch operations.
 
@@ -609,8 +616,8 @@ def _reference_moe(
         swiglu_alpha: Sigmoid multiplier for clamped SwiGLU.
         swiglu_limit: Preactivation bound for clamped SwiGLU.
         situ_glu: Whether to apply the SiTU-GLU formula.
-        situ_glu_beta: Gate tanh bound for SiTU-GLU.
-        situ_glu_linear_beta: Up-projection tanh bound for SiTU-GLU.
+        situ_glu_gate_beta: Gate tanh bound for SiTU-GLU.
+        situ_glu_up_beta: Up-projection tanh bound for SiTU-GLU.
 
     Returns:
         Reference output with shape ``[T, D]``.
@@ -642,13 +649,11 @@ def _reference_moe(
                 ).to(x.dtype)
             elif situ_glu:
                 gate_f32 = (
-                    situ_glu_beta
-                    * torch.tanh(gate_f32 / situ_glu_beta)
+                    situ_glu_gate_beta
+                    * torch.tanh(gate_f32 / situ_glu_gate_beta)
                     * torch.sigmoid(gate_f32)
                 )
-                up_f32 = situ_glu_linear_beta * torch.tanh(
-                    up_f32 / situ_glu_linear_beta
-                )
+                up_f32 = situ_glu_up_beta * torch.tanh(up_f32 / situ_glu_up_beta)
                 h2 = (gate_f32 * up_f32).to(x.dtype)
             else:
                 h2 = (gate_f32 * torch.sigmoid(gate_f32) * up_f32).to(x.dtype)
@@ -676,8 +681,8 @@ def _reference_moe_nvfp4_real_quant(
     swiglu_alpha: float = 1.702,
     swiglu_limit: float = 7.0,
     situ_glu: bool = False,
-    situ_glu_beta: float = 4.0,
-    situ_glu_linear_beta: float = 25.0,
+    situ_glu_gate_beta: float = 4.0,
+    situ_glu_up_beta: float = 25.0,
     saved_activations: dict[str, Any] | None = None,
     use_four_over_six: bool = False,
 ) -> torch.Tensor:
@@ -694,8 +699,8 @@ def _reference_moe_nvfp4_real_quant(
         swiglu_alpha: Sigmoid multiplier for clamped SwiGLU.
         swiglu_limit: Preactivation bound for clamped SwiGLU.
         situ_glu: Whether to apply the SiTU-GLU formula.
-        situ_glu_beta: Gate tanh bound for SiTU-GLU.
-        situ_glu_linear_beta: Up-projection tanh bound for SiTU-GLU.
+        situ_glu_gate_beta: Gate tanh bound for SiTU-GLU.
+        situ_glu_up_beta: Up-projection tanh bound for SiTU-GLU.
         saved_activations: Optional output dictionary populated with
             expert-grouped ``x_bw`` and ``h1`` rows plus route-ordered ``h3``.
         use_four_over_six: Whether to use adaptive 4/6 scaling for both GEMMs
@@ -766,11 +771,11 @@ def _reference_moe_nvfp4_real_quant(
             ).to(output_dtype)
         elif situ_glu:
             gate_f32 = (
-                situ_glu_beta
-                * torch.tanh(gate_f32 / situ_glu_beta)
+                situ_glu_gate_beta
+                * torch.tanh(gate_f32 / situ_glu_gate_beta)
                 * torch.sigmoid(gate_f32)
             )
-            up_f32 = situ_glu_linear_beta * torch.tanh(up_f32 / situ_glu_linear_beta)
+            up_f32 = situ_glu_up_beta * torch.tanh(up_f32 / situ_glu_up_beta)
             h2 = (gate_f32 * up_f32).to(output_dtype)
         else:
             h2 = (gate_f32 * torch.sigmoid(gate_f32) * up_f32).to(output_dtype)
@@ -973,6 +978,32 @@ def _all_gather_cat(tensor: torch.Tensor) -> torch.Tensor:
     return torch.cat(gathered)
 
 
+def _saved_int64_vector_lengths(output: torch.Tensor) -> list[int]:
+    """Return the lengths of one-dimensional int64 tensors saved for backward.
+
+    Args:
+        output: Result of a differentiable ``dist_moe.routed_experts`` call.
+
+    Returns:
+        Lengths of every saved 1-D int64 tensor reachable from ``output``.
+    """
+    lengths, seen, stack = [], set(), [output.grad_fn]
+    while stack:
+        node = stack.pop()
+        if node is None or node in seen:
+            continue
+        seen.add(node)
+        for saved in getattr(node, "saved_tensors", ()) or ():
+            if (
+                isinstance(saved, torch.Tensor)
+                and saved.dtype == torch.int64
+                and saved.dim() == 1
+            ):
+                lengths.append(saved.numel())
+        stack.extend(next_node for next_node, _ in node.next_functions)
+    return lengths
+
+
 def _blockscaled_tolerance(
     format: dist_moe.BlockScaledFormat,
     direction: str,
@@ -1024,8 +1055,8 @@ class DistMoeConfigTest(unittest.TestCase):
             max_moe_layers_per_activation_slot=1,
             activation="situ_glu",
         )
-        self.assertEqual(config.situ_glu_beta, SITU_GLU_GATE_BETA_DEFAULT)
-        self.assertEqual(config.situ_glu_linear_beta, SITU_GLU_UP_BETA_DEFAULT)
+        self.assertEqual(config.situ_glu_gate_beta, SITU_GLU_GATE_BETA_DEFAULT)
+        self.assertEqual(config.situ_glu_up_beta, SITU_GLU_UP_BETA_DEFAULT)
 
     def test_situ_glu_specialization_ignores_inactive_bounds(self) -> None:
         """Inactive bounds cannot multiply forward/backward launch keys."""
@@ -1087,6 +1118,42 @@ class DistMoeConfigTest(unittest.TestCase):
                         self.assertEqual(
                             launch.call_args.kwargs["SITU_GLU_UP_BETA"], expected[1]
                         )
+
+    def test_pdl_launches_is_per_thread_and_restored(self) -> None:
+        """`pdl_launches` nests, is per thread, and restores after an exception.
+
+        It obeys the kill switch:
+        DIST_MOE_DISABLE_PDL unset:  pdl_launches(True) -> PDL on
+        DIST_MOE_DISABLE_PDL=1:      pdl_launches(True) -> PDL off
+        """
+        for pdl_disabled in (False, True):
+            enabled = not pdl_disabled
+            with (
+                self.subTest(pdl_disabled=pdl_disabled),
+                # pdl_launches reads _PDL_DISABLED at call time.
+                mock.patch.object(pdl_impl, "_PDL_DISABLED", pdl_disabled),
+            ):
+                self.assertFalse(pdl_impl.pdl_enabled())
+                with pdl_impl.pdl_launches(True):
+                    self.assertEqual(
+                        pdl_impl.pdl_launch_kwargs(),
+                        {"PDL": enabled, "launch_pdl": enabled},
+                    )
+                    with pdl_impl.pdl_launches(False):
+                        self.assertFalse(pdl_impl.pdl_enabled())
+                    self.assertEqual(pdl_impl.pdl_enabled(), enabled)
+                    other_thread = []
+                    thread = threading.Thread(
+                        target=lambda results: results.append(pdl_impl.pdl_enabled()),
+                        args=(other_thread,),
+                    )
+                    thread.start()
+                    thread.join()
+                    self.assertEqual(other_thread, [False])
+                with self.assertRaises(RuntimeError):
+                    with pdl_impl.pdl_launches(True):
+                        raise RuntimeError
+                self.assertFalse(pdl_impl.pdl_enabled())
 
     def test_resource_owner_types_are_factory_only(self) -> None:
         """Factory-owned resource types reject incomplete construction."""
@@ -1305,6 +1372,95 @@ class DistMoeConfigTest(unittest.TestCase):
             (2, 4, 6),
         )
 
+    def test_mega_inference_skips_token_tiles_routing_rejects(self) -> None:
+        """The inference policy never picks a Mega tile that routing rejects.
+
+        Mega pads each expert's rows to its routing multiple, usually its token tile.
+        Routing raises unless that multiple is a power of two.
+        `test_blockscaled_routing_multiple_matches_scale_page_layout` checks
+        `_routing_m_multiple` on fixed configs. This test runs the policy, which picks
+        the tile from the token count and the routing capacity. It passes if routing's
+        own check accepts the MXFP8 pick and the NVFP4 pick keeps its 128-row tile.
+
+        MXFP8, 224 local experts, top-16, 2048 tokens: 147 tokens per expert,
+        routing capacity 1,076,992 rows (224 * 4808).
+
+            first pass, no capacity:  160-row tile, doesn't divide capacity  skipped
+            second pass:              224-row tile, not a power of two       skipped
+            no config left:           default config, 128-row multiple       passes
+
+        NVFP4, 8 local experts, top-2, 520 tokens: 130 tokens per expert, routing
+        capacity 38,400 rows. The policy narrows the 160-row tile to 128 rows, so
+        the power-of-two skip must not drop it.
+
+            first pass, no capacity:  160-row tile, narrowed to 128 rows     kept
+        """
+        config = inference_config_impl._blockscaled_inference_config(
+            format=blockscaled_config_impl.MXFP8_E4M3,
+            num_tokens=2048,
+            topk=16,
+            num_local_experts=224,
+            hidden_dim=3584,
+            intermediate_dim=3072,
+            num_sms=148,
+            routing_capacity=1_076_992,
+            mega=True,
+            interleaved_fc13=True,
+        )
+        compute = blockscaled_impl._ComputeDispatch(
+            config=config,
+            blockscaled=blockscaled_impl._BlockscaledConfig(
+                format=_KernelBlockScaledFormat.MXFP8_E4M3, mega=True
+            ),
+        )
+        # Routing's own check: raises "m_multiple_of must be a positive power of two".
+        routing_metadata_impl._normalize_m_multiple_of(
+            blockscaled_impl._routing_m_multiple(compute, inference_mode=True)
+        )
+
+        narrowed = inference_config_impl._blockscaled_inference_config(
+            format=blockscaled_config_impl.NVFP4,
+            num_tokens=520,
+            topk=2,
+            num_local_experts=8,
+            hidden_dim=7168,
+            intermediate_dim=2048,
+            num_sms=148,
+            routing_capacity=38_400,
+            mega=True,
+            interleaved_fc13=True,
+        )
+        self.assertIsNotNone(narrowed)
+        self.assertEqual(narrowed["BLOCK_SIZE_N"], 128)
+
+    def test_decode_routing_gate_needs_resident_ctas(self) -> None:
+        """Decode routing runs only if every CTA fits on the GPU at once.
+
+        Its cooperative launch can hang otherwise. Expert counts that are not a
+        power of two are fine.
+        """
+        cases = (
+            (1, 19000, 256, False),  # 149 CTAs > 148 SMs, under the routes bound
+            (4, 64, 896, True),  # 896 experts, not a power of two
+        )
+        with mock.patch.object(
+            routing_metadata_impl, "num_sms_per_device", return_value=148
+        ):
+            for world_size, num_tokens, num_experts, expected in cases:
+                with self.subTest(world_size=world_size, num_tokens=num_tokens):
+                    self.assertIs(
+                        routing_metadata_impl._can_use_decode_routing(
+                            use_low_latency=True,
+                            expert_id_offset=None,
+                            generate_bwd_gather_ptrs=False,
+                            world_size=world_size,
+                            num_tokens=num_tokens,
+                            topk=8,
+                            num_experts=num_experts,
+                        ),
+                        expected,
+                    )
+
     def test_mega_bprop_rejects_swap_ab_paged_scale_rows(self) -> None:
         """Mega DGRAD+WGRAD rejects SWAP_AB tiles with paged row scales.
 
@@ -1439,6 +1595,29 @@ class DistMoeConfigTest(unittest.TestCase):
                     ],
                     block_m,
                 )
+
+    def test_bf16_inference_fused_swiglu_dispatch_keeps_two_accumulators(
+        self,
+    ) -> None:
+        """Past 256 rows per expert, the SwiGLU-writing dispatch keeps 2 TMEM buffers.
+
+        With one accumulator, the next tile's MMAs would wait for the slow SwiGLU
+        epilogue. 8192 rows per expert reaches the deep-prefill path.
+        """
+        multiple = dist_grouped_gemm_impl.NATIVE_SWIGLU_EPILOGUE_TILE_N_MULTIPLE
+        for rows_per_expert in (257, 1024, 8192):
+            with self.subTest(rows_per_expert=rows_per_expert):
+                name = dist_grouped_gemm_impl._resolve_dist_grouped_gemm_config(
+                    config=None,
+                    kernel_M=rows_per_expert * 64,
+                    G=64,
+                    problem_type=grouped_gemm_impl._FPROP,
+                    N=8192,
+                    num_sms=148,
+                    epilogue_tile_n_multiple=multiple,
+                )
+                config = grouped_gemm_config_impl.GROUPED_GEMM_CONFIGS[name]
+                self.assertGreaterEqual(config["NUM_TMEM_BUFFERS"], 2)
 
     def test_wide_tmem_load_workaround_targets_blackwell(self) -> None:
         """Apply the TMEM-load cap to both Blackwell targets and nothing else."""
@@ -1611,7 +1790,7 @@ class DistMoeConfigTest(unittest.TestCase):
 
     def test_rejects_invalid_situ_glu_parameters(self) -> None:
         """SiTU-GLU requires finite positive static bounds."""
-        for field in ("situ_glu_beta", "situ_glu_linear_beta"):
+        for field in ("situ_glu_gate_beta", "situ_glu_up_beta"):
             for value in (0.0, float("nan"), float("inf")):
                 with (
                     self.subTest(field=field, value=value),
@@ -1631,9 +1810,21 @@ class DistMoeConfigTest(unittest.TestCase):
                         **{field: value},
                     )
 
-    def test_rejects_blockscaled_situ_glu(self) -> None:
-        """SiTU-GLU remains unavailable for block-scaled execution."""
-        with self.assertRaisesRegex(ValueError, "BF16 execution only"):
+    def test_blockscaled_situ_glu_supports_only_mxfp8(self) -> None:
+        """SiTU-GLU accepts MXFP8 and rejects the NVFP4 inference format."""
+        config = dist_moe.Config(
+            max_num_local_input_tokens=4,
+            hidden_dim=128,
+            intermediate_dim=128,
+            top_k=2,
+            num_experts=4,
+            max_moe_layers_per_activation_slot=1,
+            activation="situ_glu",
+            block_scaled=dist_moe.BlockScaledConfig(),
+        )
+        self.assertEqual(config.activation, "situ_glu")
+
+        with self.assertRaisesRegex(ValueError, "supports MXFP8 E4M3 only"):
             dist_moe.Config(
                 max_num_local_input_tokens=4,
                 hidden_dim=128,
@@ -1642,8 +1833,137 @@ class DistMoeConfigTest(unittest.TestCase):
                 num_experts=4,
                 max_moe_layers_per_activation_slot=1,
                 activation="situ_glu",
-                block_scaled=dist_moe.BlockScaledConfig(),
+                block_scaled=dist_moe.BlockScaledConfig(
+                    format=dist_moe.BlockScaledFormat.NVFP4,
+                ),
             )
+
+    def test_bf16_block_major_weight_preparation(self) -> None:
+        """The factory copies [E, N, K] into [E, K / 64, N, 64] and rejects bad input.
+
+        It refills in place: all experts, or a slice with `out_expert_start`, which
+        must give the same bytes as one full refill.
+        """
+        weight_ENK = torch.randn(3, 5, 192, dtype=torch.bfloat16)
+        prepared = dist_moe.prepare_bf16_block_major_weight(weight_ENK)
+        self.assertEqual(prepared.block_major_data.shape, (3, 3, 5, 64))
+        for expert, row, column in ((0, 0, 0), (1, 4, 70), (2, 3, 191)):
+            self.assertEqual(
+                prepared.block_major_data[expert, column // 64, row, column % 64],
+                weight_ENK[expert, row, column],
+            )
+
+        # A refill writes the same tensor object, so CUDA graphs and FSDP keep it.
+        storage = prepared.block_major_data
+        new_weight_ENK = torch.randn_like(weight_ENK)
+        refilled = dist_moe.prepare_bf16_block_major_weight(
+            new_weight_ENK, out=prepared
+        )
+        self.assertIs(refilled, prepared)
+        self.assertIs(refilled.block_major_data, storage)
+        torch.testing.assert_close(
+            storage,
+            dist_moe.prepare_bf16_block_major_weight(new_weight_ENK).block_major_data,
+            rtol=0,
+            atol=0,
+        )
+
+        # Refilling 2 experts, then 1, writes the same bytes as one full refill.
+        chunked_weight_ENK = torch.randn_like(weight_ENK)
+        for expert_start, expert_end in ((0, 2), (2, 3)):
+            dist_moe.prepare_bf16_block_major_weight(
+                chunked_weight_ENK[expert_start:expert_end],
+                out=prepared,
+                out_expert_start=expert_start,
+            )
+        prepared_at_once = dist_moe.prepare_bf16_block_major_weight(chunked_weight_ENK)
+        torch.testing.assert_close(
+            storage, prepared_at_once.block_major_data, rtol=0, atol=0
+        )
+
+        with self.assertRaisesRegex(TypeError, "prepare_bf16_block_major_weight"):
+            dist_moe.PreparedBf16Weight()
+        for bad in (
+            torch.randn(5, 192, dtype=torch.bfloat16),
+            torch.randn(3, 5, 96, dtype=torch.bfloat16),
+            torch.randn(3, 5, 192),
+            torch.randn(3, 192, 5, dtype=torch.bfloat16).transpose(1, 2),
+        ):
+            with (
+                self.subTest(shape=tuple(bad.shape), dtype=bad.dtype),
+                self.assertRaisesRegex(ValueError, "contiguous BF16"),
+            ):
+                dist_moe.prepare_bf16_block_major_weight(bad)
+        float32_out = dist_moe.PreparedBf16Weight._create(
+            block_major_data=torch.empty(3, 3, 5, 64)
+        )
+        for case, bad_weight, bad_out, out_expert_start in (
+            ("shape", torch.randn(3, 6, 192, dtype=torch.bfloat16), prepared, None),
+            ("dtype", weight_ENK, float32_out, None),
+            ("fewer experts", weight_ENK[:2], prepared, None),
+            ("past the last expert", weight_ENK[:2], prepared, 2),
+            ("negative start", weight_ENK[:2], prepared, -1),
+        ):
+            with (
+                self.subTest(case=case),
+                self.assertRaisesRegex(ValueError, "out holds"),
+            ):
+                dist_moe.prepare_bf16_block_major_weight(
+                    bad_weight, out=bad_out, out_expert_start=out_expert_start
+                )
+        with self.assertRaisesRegex(ValueError, "needs out"):
+            dist_moe.prepare_bf16_block_major_weight(weight_ENK, out_expert_start=0)
+
+    def test_bf16_interleaved_w13_preparation_and_policy(self) -> None:
+        """fuse_swiglu puts gate/up rows in groups of 16 before the block-major copy.
+
+        A refill must keep the interleave it was built with. Refilling one expert at
+        a time (`out_expert_start`) must give the same bytes as one full prepare.
+        SiTU-GLU never fuses: the dispatch epilogue computes SwiGLU only.
+        """
+        w13_ENK = torch.randn(2, 64, 128, dtype=torch.bfloat16)  # F = 32
+        prepared = dist_moe.prepare_bf16_block_major_weight(w13_ENK, fuse_swiglu=True)
+        # Row order: g0..g15 u0..u15 g16..g31 u16..u31.
+        gate_EFK, up_EFK = w13_ENK.view(2, 2, 32, 128).unbind(1)
+        interleaved_ENK = torch.cat(
+            (gate_EFK[:, :16], up_EFK[:, :16], gate_EFK[:, 16:], up_EFK[:, 16:]), dim=1
+        )
+        torch.testing.assert_close(
+            prepared.block_major_data,
+            dist_moe.prepare_bf16_block_major_weight(interleaved_ENK).block_major_data,
+            rtol=0,
+            atol=0,
+        )
+        chunked = dist_moe.prepare_bf16_block_major_weight(
+            torch.zeros_like(w13_ENK), fuse_swiglu=True
+        )
+        for expert in range(2):
+            dist_moe.prepare_bf16_block_major_weight(
+                w13_ENK[expert : expert + 1],
+                fuse_swiglu=True,
+                out=chunked,
+                out_expert_start=expert,
+            )
+        torch.testing.assert_close(
+            chunked.block_major_data, prepared.block_major_data, rtol=0, atol=0
+        )
+        for fuse_swiglu in (False, True):
+            with (
+                self.subTest(out_fuse_swiglu=not fuse_swiglu),
+                self.assertRaisesRegex(ValueError, "fuse_swiglu"),
+            ):
+                dist_moe.prepare_bf16_block_major_weight(
+                    w13_ENK,
+                    fuse_swiglu=fuse_swiglu,
+                    out=dist_moe.prepare_bf16_block_major_weight(
+                        w13_ENK, fuse_swiglu=not fuse_swiglu
+                    ),
+                )
+        with self.assertRaisesRegex(ValueError, "N of 32"):
+            dist_moe.prepare_bf16_block_major_weight(
+                torch.randn(2, 48, 128, dtype=torch.bfloat16), fuse_swiglu=True
+            )
+        self.assertFalse(dist_moe.should_fuse_bf16_swiglu(7168, "situ_glu"))
 
     def test_mxfp8_weight_preparation_supports_fake_tensor_tracing(self) -> None:
         """Fake preparation preserves exact packed shapes and backward ownership.
@@ -2012,6 +2332,110 @@ class DistMoeConfigTest(unittest.TestCase):
                 )
                 self.assertIsNotNone(device_plan.inference_operand_bytes)
                 self.assertGreater(device_plan.inference_operand_bytes, 0)
+
+    def test_static_mega_counters_lead_every_layout(self) -> None:
+        """The static Mega counters view starts at byte 0 for every token-tile
+        layout, so routing can zero it before Mega picks its tile.
+
+        Checks 32-, 64-compact- and 256-row tiles: `counters` starts at byte 0 with
+        the view's size. CPU check: `bind()` needs CUDA.
+        """
+        storage = torch.empty(1 << 20, dtype=torch.uint8)
+        formats = (blockscaled_config_impl.MXFP8_E4M3, blockscaled_config_impl.NVFP4)
+        cases = ((32, False), (64, True), (256, False))
+        for fmt, (block_n, compact) in (
+            (block_format, case) for block_format in formats for case in cases
+        ):
+            with self.subTest(format=fmt, block_n=block_n, compact=compact):
+                shape = {"rows": 1024, "groups": 8, "hidden_dim": 256, "format": fmt}
+                view = chunked_mega_impl._static_counters_view(storage, **shape)
+                layout = chunked_mega_impl._chunked_mega_operand_layout(
+                    **shape,
+                    intermediate_dim=256,
+                    config={"BLOCK_SIZE_N": block_n, "COMPACT_DECODE_ROWS": compact},
+                    num_sms=148,
+                    interleaved_fc13=True,
+                )
+                counters = next(r for r in layout.regions if r.name == "counters")
+                self.assertEqual(counters.offset_bytes, 0)
+                self.assertEqual(counters.shape, (view.numel(),))
+
+    def test_stage_all_fc13_decision_table(self) -> None:
+        """`_stage_all_fc13` picks stage-all at prefill only when every guard passes.
+
+        Base row: prefill (4 x num_sms x 128 rows), MXFP8, interleaved W13, compute
+        capability 10.3, EP 16, D 7168, I 3072 -> stage-all. Each other row changes the
+        inputs it names. The two stage-all GPU tests patch this predicate to a
+        constant, so this is the only check of its guards.
+        """
+        num_sms = 152
+        decode_rows = num_sms * 128 - 1
+        base = {
+            "interleaved_fc13": True,
+            "rows": num_sms * 128 * 4,
+            "num_sms": num_sms,
+            "hidden_dim": 7168,
+            "intermediate_dim": 3072,
+            "mixed_weight_format": False,
+            "format": blockscaled_config_impl.MXFP8_E4M3,
+            "explicit_schedule": False,
+            "world_size": 16,
+            "device_capability": (10, 3),
+        }
+        cases = (
+            ("base", {}, True),
+            ("compute capability 10.0", {"device_capability": (10, 0)}, False),
+            ("EP 32", {"world_size": 32}, False),
+            (
+                "explicit activation ring or lead window",
+                {"explicit_schedule": True},
+                False,
+            ),
+            ("NVFP4", {"format": blockscaled_config_impl.NVFP4}, False),
+            ("A8W4", {"mixed_weight_format": True}, False),
+            ("plain W13", {"interleaved_fc13": False}, False),
+            ("I = D", {"intermediate_dim": 7168}, False),
+            # The EP 16 minimum I is 15/16 x 5000 - 2150 = 2537.5.
+            ("I 2538", {"intermediate_dim": 2538}, True),
+            ("I 2537", {"intermediate_dim": 2537}, False),
+            ("D 12288, I 3072", {"hidden_dim": 12288}, False),
+            ("D 12288, I 3200", {"hidden_dim": 12288, "intermediate_dim": 3200}, True),
+            (
+                "decode, compute capability 10.0, EP 32",
+                {"rows": decode_rows, "device_capability": (10, 0), "world_size": 32},
+                True,
+            ),
+            (
+                "decode, plain W13, D >= 2 I",
+                {"rows": decode_rows, "interleaved_fc13": False},
+                True,
+            ),
+            (
+                "decode, plain W13, D < 2 I",
+                {
+                    "rows": decode_rows,
+                    "interleaved_fc13": False,
+                    "hidden_dim": 4096,
+                    "intermediate_dim": 4096,
+                },
+                False,
+            ),
+            (
+                "A8W4, D <= 2 I, 31 rows per SM",
+                {"mixed_weight_format": True, "hidden_dim": 3584, "rows": num_sms * 31},
+                True,
+            ),
+            (
+                "A8W4, D <= 2 I, 32 rows per SM",
+                {"mixed_weight_format": True, "hidden_dim": 3584, "rows": num_sms * 32},
+                False,
+            ),
+        )
+        for name, change, expected in cases:
+            with self.subTest(name):
+                self.assertIs(
+                    chunked_mega_impl._stage_all_fc13(**{**base, **change}), expected
+                )
 
     def test_callback_options_require_eager_execution(self) -> None:
         """Only Python-owned execution controls leave the custom-op path."""
@@ -2411,6 +2835,51 @@ class DistMoeBufferTest(unittest.TestCase):
 class DistMoeKernelTest(unittest.TestCase):
     """Numerical tests for CuTe grouped GEMM and distributed MoE."""
 
+    def test_scale_and_sum_no_copy_matches_copy(self) -> None:
+        """The no-copy top-k sum gives the copying call's exact bits.
+
+        top-8, D 2048, BF16 output, 40% inactive routes with NaN rows and scores
+        top-2, D 256, FP32 output, every route valid: a load order that changes
+            the compiler's FMA pairing can move FP32 sums by 1 ulp here
+        """
+        generator = torch.Generator(device="cuda").manual_seed(5)
+        # (tokens, top-k, hidden, inactive fraction, output dtype)
+        cases = (
+            (1, 8, 2048, 0.4, None),
+            (64, 8, 2048, 0.4, None),
+            (128, 8, 2048, 0.4, None),
+            (128, 2, 256, 0.0, torch.float32),
+        )
+        for num_tokens, top_k, hidden_dim, inactive_fraction, output_dtype in cases:
+            x = torch.randn(
+                num_tokens, top_k, hidden_dim, device="cuda", generator=generator
+            ).bfloat16()
+            scale = torch.rand(num_tokens, top_k, device="cuda", generator=generator)
+            expert_ids = torch.randint(
+                0, 256, (num_tokens, top_k), device="cuda", generator=generator
+            )
+            inactive = (
+                torch.rand(num_tokens, top_k, device="cuda", generator=generator)
+                < inactive_fraction
+            )
+            expert_ids[inactive] = -1
+            x[inactive] = float("nan")
+            scale[inactive] = float("nan")
+
+            outputs = [
+                scale_and_sum(
+                    x,
+                    scale,
+                    expert_ids=expert_ids,
+                    return_copy=with_copy,
+                    output_dtype=output_dtype,
+                )[0]
+                for with_copy in (True, False)
+            ]
+            with self.subTest(num_tokens=num_tokens, top_k=top_k):
+                self.assertTrue(torch.isfinite(outputs[0]).all())
+                torch.testing.assert_close(outputs[1], outputs[0], rtol=0, atol=0)
+
     def _run_fake_residual_chain(
         self,
         config: dist_moe.Config,
@@ -2757,6 +3226,218 @@ class DistMoeKernelTest(unittest.TestCase):
             )
         )
         torch.testing.assert_close(actual_scale_inv, expected_scale_inv, rtol=0, atol=0)
+
+    def test_decode_routing_clear_stays_inside_pointer_tables(self) -> None:
+        """The decode clear zeroes the rows a call can fill and nothing else.
+
+        Each pointer table is a view into a longer sentinel-filled row, so a
+        store past the table shows up as a changed sentinel. A table longer than
+        the call's worst case keeps its tail; a table shorter than it, as a
+        receive ceiling below the worst case allocates, is zeroed in full and
+        the clear stops at its end. Equality is exact.
+        """
+        world_size, num_tokens, topk, num_experts, m_multiple_of = 2, 4, 8, 16, 16
+        required = routing_metadata_impl._routing_ptrs_size(
+            world_size=world_size,
+            num_tokens=num_tokens,
+            topk=topk,
+            num_local_experts=num_experts // world_size,
+            m_multiple_of=m_multiple_of,
+        )
+        sentinel = -7
+        for table_rows in (required // 2, required + 64):
+            with self.subTest(table_rows=table_rows, required=required):
+                backing = torch.full(
+                    (2, table_rows + required),
+                    sentinel,
+                    dtype=torch.int64,
+                    device="cuda",
+                )
+                prepared = routing_metadata_impl._allocate_prepared_decode_routing(
+                    routing_buffer=mock.Mock(),
+                    dispatch_buffer=mock.Mock(),
+                    combine_buffer=mock.Mock(),
+                    device=backing.device,
+                    local_rank=0,
+                    world_size=world_size,
+                    num_tokens=num_tokens,
+                    topk=topk,
+                    num_experts=num_experts,
+                    dispatch_stride_bytes=0,
+                    scatter_stride_bytes=0,
+                    m_multiple_of=m_multiple_of,
+                    max_num_recv_tokens=None,
+                )
+                prepared = dataclasses.replace(
+                    prepared,
+                    output=dataclasses.replace(
+                        prepared.output,
+                        fwd_gather_ptrs=backing[0, :table_rows],
+                        scatter_ptrs=backing[1, :table_rows],
+                    ),
+                )
+
+                routing_metadata_impl._clear_prepared_decode_routing(prepared)
+
+                cleared = min(required, table_rows)
+                self.assertTrue(
+                    torch.equal(
+                        backing[:, :cleared], torch.zeros_like(backing[:, :cleared])
+                    )
+                )
+                self.assertTrue(
+                    torch.equal(
+                        backing[:, cleared:],
+                        torch.full_like(backing[:, cleared:], sentinel),
+                    )
+                )
+
+    def test_bf16_training_fake_matches_real_state_shapes(self) -> None:
+        """BF16 training's fake returns the state shapes of the real forward.
+
+        Traces one training call in real mode (the real op's outputs) and in
+        fake mode (the fake's outputs) and compares the forward node's state
+        shapes. Top-2 of 4 local experts at EP 1, 8 tokens: the pointer tables
+        hold 8 x 2 = 16 rows, below num_experts x tokens = 32. Equality is exact.
+        """
+        context, case_a, _, w13_EFD, w2_EDF = self._create_case(inference=False)
+        x_TD, topk_expert_ids_TK, topk_scores_TK = case_a
+        for tensor in (x_TD, topk_scores_TK, w13_EFD, w2_EDF):
+            tensor.requires_grad_()
+
+        def run(
+            x_TD: torch.Tensor,
+            topk_expert_ids_TK: torch.Tensor,
+            topk_scores_TK: torch.Tensor,
+        ) -> torch.Tensor:
+            """Run one BF16 training forward through the registered operation."""
+            return dist_moe.routed_experts(
+                x_TD, topk_expert_ids_TK, topk_scores_TK, w13_EFD, w2_EDF, context
+            )
+
+        state_shapes = {}
+        for tracing_mode in ("real", "fake"):
+            context.reset()
+            traced = make_fx(
+                run, tracing_mode=tracing_mode, _allow_non_fake_inputs=True
+            )(x_TD, topk_expert_ids_TK, topk_scores_TK)
+            (forward_node,) = [
+                node
+                for node in traced.graph.nodes
+                if node.target is torch.ops.dist_moe.bf16_forward.default
+            ]
+            _, state_tensors = forward_node.meta["val"]
+            state_shapes[tracing_mode] = [
+                tuple(tensor.shape) for tensor in state_tensors
+            ]
+        self.assertEqual(state_shapes["fake"], state_shapes["real"])
+
+    def test_decode_routing_clear_stays_inside_ceiling_sized_tables(self) -> None:
+        """A receive ceiling shortens the decode tables; the clear stays in them.
+
+        With a ceiling below the topology worst case, the decode pointer tables
+        have exactly the ceiling's length. Each table is then replaced by a view
+        into a longer sentinel-filled row, so a store past its end shows up as
+        a changed sentinel: the clear must zero every table row and change
+        nothing after it. Without a ceiling the tables keep the worst case.
+        Equality is exact.
+        """
+        world_size, num_tokens, topk, num_experts, m_multiple_of = 2, 4, 8, 16, 16
+        worst_case = routing_metadata_impl._routing_ptrs_size(
+            world_size=world_size,
+            num_tokens=num_tokens,
+            topk=topk,
+            num_local_experts=num_experts // world_size,
+            m_multiple_of=m_multiple_of,
+        )
+        sentinel = -7
+        for ceiling in (worst_case // 2, None):
+            with self.subTest(ceiling=ceiling, worst_case=worst_case):
+                prepared = routing_metadata_impl._allocate_prepared_decode_routing(
+                    routing_buffer=mock.Mock(),
+                    dispatch_buffer=mock.Mock(),
+                    combine_buffer=mock.Mock(),
+                    device=torch.device("cuda"),
+                    local_rank=0,
+                    world_size=world_size,
+                    num_tokens=num_tokens,
+                    topk=topk,
+                    num_experts=num_experts,
+                    dispatch_stride_bytes=0,
+                    scatter_stride_bytes=0,
+                    m_multiple_of=m_multiple_of,
+                    max_num_recv_tokens=ceiling,
+                )
+                table_rows = worst_case if ceiling is None else ceiling
+                self.assertEqual(prepared.output.fwd_gather_ptrs.numel(), table_rows)
+                self.assertEqual(prepared.output.scatter_ptrs.numel(), table_rows)
+                backing = torch.full(
+                    (2, table_rows + worst_case),
+                    sentinel,
+                    dtype=torch.int64,
+                    device="cuda",
+                )
+                prepared = dataclasses.replace(
+                    prepared,
+                    output=dataclasses.replace(
+                        prepared.output,
+                        fwd_gather_ptrs=backing[0, :table_rows],
+                        scatter_ptrs=backing[1, :table_rows],
+                    ),
+                )
+
+                routing_metadata_impl._clear_prepared_decode_routing(prepared)
+
+                self.assertTrue(
+                    torch.equal(
+                        backing[:, :table_rows],
+                        torch.zeros_like(backing[:, :table_rows]),
+                    )
+                )
+                self.assertTrue(
+                    torch.equal(
+                        backing[:, table_rows:],
+                        torch.full_like(backing[:, table_rows:], sentinel),
+                    )
+                )
+
+    def test_decode_routing_clear_copies_every_expert_id_past_short_tables(
+        self,
+    ) -> None:
+        """The decode clear publishes every expert ID even when tables are short.
+
+        64 tokens at top-8 is 512 routing slots, and a 128-row receive ceiling
+        makes the pointer tables shorter than that. The clear launch also copies
+        the expert IDs into the routing buffer, so it must cover all 512 slots,
+        not just the table rows. Equality is exact.
+        """
+        world_size, num_tokens, topk, num_experts, ceiling = 2, 64, 8, 16, 128
+        prepared = routing_metadata_impl._allocate_prepared_decode_routing(
+            routing_buffer=mock.Mock(),
+            dispatch_buffer=mock.Mock(),
+            combine_buffer=mock.Mock(),
+            device=torch.device("cuda"),
+            local_rank=0,
+            world_size=world_size,
+            num_tokens=num_tokens,
+            topk=topk,
+            num_experts=num_experts,
+            dispatch_stride_bytes=0,
+            scatter_stride_bytes=0,
+            m_multiple_of=0,
+            max_num_recv_tokens=ceiling,
+        )
+        self.assertEqual(prepared.output.fwd_gather_ptrs.numel(), ceiling)
+        expert_ids = torch.randint(
+            num_experts, (num_tokens, topk), dtype=torch.int32, device="cuda"
+        )
+        routing_output = torch.full_like(expert_ids, -1)
+
+        routing_metadata_impl._clear_prepared_decode_routing(
+            prepared, expert_ids=expert_ids, local_routing_buffer=routing_output
+        )
+
+        self.assertTrue(torch.equal(routing_output, expert_ids))
 
     def test_scratch_only_plan_preserves_activation_stack(self) -> None:
         """A grad-free BF16 plan must not leave state for a nonexistent backward."""
@@ -3266,8 +3947,8 @@ class DistMoeKernelTest(unittest.TestCase):
         activation: Literal["swiglu", "swiglu_clamped", "situ_glu"] = "swiglu",
         swiglu_alpha: float = 1.702,
         swiglu_limit: float = 7.0,
-        situ_glu_beta: float = 4.0,
-        situ_glu_linear_beta: float = 25.0,
+        situ_glu_gate_beta: float = 4.0,
+        situ_glu_up_beta: float = 25.0,
         inference: bool = True,
         block_scaled: dist_moe.BlockScaledConfig | None = None,
         wgrad_dtype: torch.dtype | None = None,
@@ -3285,8 +3966,8 @@ class DistMoeKernelTest(unittest.TestCase):
             activation: SwiGLU variant used by the expert MLP.
             swiglu_alpha: Sigmoid multiplier for clamped SwiGLU.
             swiglu_limit: Preactivation bound for clamped SwiGLU.
-            situ_glu_beta: Gate tanh bound for SiTU-GLU.
-            situ_glu_linear_beta: Up-projection tanh bound for SiTU-GLU.
+            situ_glu_gate_beta: Gate tanh bound for SiTU-GLU.
+            situ_glu_up_beta: Up-projection tanh bound for SiTU-GLU.
             inference: Whether to create a scratch-only inference context.
             block_scaled: Optional block-scaled execution policy.
             wgrad_dtype: Optional explicit weight-gradient output dtype.
@@ -3351,8 +4032,8 @@ class DistMoeKernelTest(unittest.TestCase):
                 activation=activation,
                 swiglu_alpha=swiglu_alpha,
                 swiglu_limit=swiglu_limit,
-                situ_glu_beta=situ_glu_beta,
-                situ_glu_linear_beta=situ_glu_linear_beta,
+                situ_glu_gate_beta=situ_glu_gate_beta,
+                situ_glu_up_beta=situ_glu_up_beta,
                 wgrad_dtype=wgrad_dtype,
                 inference=inference,
             ),
@@ -3541,6 +4222,7 @@ class DistMoeKernelTest(unittest.TestCase):
 
         Dynamic and prepared weights must also produce bitwise-identical
         outputs, proving that preparation changes ownership rather than math.
+        One route and all of token 0 are -1, with expert-ID validation on.
         """
         for pipeline in ("staged", "mega"):
             with self.subTest(pipeline=pipeline):
@@ -3553,6 +4235,10 @@ class DistMoeKernelTest(unittest.TestCase):
                     block_scaled=policy,
                 )
                 x_TD, topk_expert_ids_TK, topk_scores_TK = case_a
+                topk_expert_ids_TK = topk_expert_ids_TK.clone()
+                topk_expert_ids_TK[0] = -1
+                topk_expert_ids_TK[1, 1] = -1
+                topk_scores_TK = topk_scores_TK.masked_fill(topk_expert_ids_TK < 0, 0.0)
                 expected_TD = _reference_moe(
                     x_TD,
                     topk_expert_ids_TK,
@@ -3589,7 +4275,11 @@ class DistMoeKernelTest(unittest.TestCase):
                                 w13_operand,
                                 w2_operand,
                                 context,
+                                options=dist_moe.ExecutionOptions(
+                                    validate_expert_ids=True
+                                ),
                             )
+                        self.assertEqual(torch.count_nonzero(actual_TD[0]).item(), 0)
                         _rtol, _atol, relative_l2, cosine = _blockscaled_tolerance(
                             policy.format,
                             "fwd",
@@ -3603,6 +4293,266 @@ class DistMoeKernelTest(unittest.TestCase):
                             cosine,
                         )
                         outputs.append(actual_TD)
+                torch.testing.assert_close(outputs[0], outputs[1], rtol=0, atol=0)
+
+    def test_mxfp8_situ_glu_staged_and_mega_inference_match_reference(self) -> None:
+        """Keep plain and SiTU compile caches distinct and bound SiTU error."""
+        situ_glu_gate_beta = 3.5
+        situ_glu_up_beta = 20.0
+        for pipeline in ("staged", "mega"):
+            with self.subTest(pipeline=pipeline):
+                policy = dist_moe.BlockScaledConfig(
+                    format=dist_moe.BlockScaledFormat.MXFP8_E4M3,
+                    pipeline=pipeline,
+                )
+                plain_context, plain_case, _, plain_w13, plain_w2 = self._create_case(
+                    inference=True,
+                    block_scaled=policy,
+                )
+                with torch.no_grad():
+                    dist_moe.routed_experts(
+                        *plain_case,
+                        plain_w13,
+                        plain_w2,
+                        plain_context,
+                    )
+                plain_context.close()
+
+                context, case_a, _, w13_EFD, w2_EDF = self._create_case(
+                    activation="situ_glu",
+                    situ_glu_gate_beta=situ_glu_gate_beta,
+                    situ_glu_up_beta=situ_glu_up_beta,
+                    inference=True,
+                    block_scaled=policy,
+                )
+                x_TD, topk_expert_ids_TK, topk_scores_TK = case_a
+                expected_TD = _reference_moe(
+                    x_TD,
+                    topk_expert_ids_TK,
+                    topk_scores_TK,
+                    w13_EFD,
+                    w2_EDF,
+                    situ_glu=True,
+                    situ_glu_gate_beta=situ_glu_gate_beta,
+                    situ_glu_up_beta=situ_glu_up_beta,
+                )
+                with torch.no_grad():
+                    actual_TD = dist_moe.routed_experts(
+                        x_TD,
+                        topk_expert_ids_TK,
+                        topk_scores_TK,
+                        w13_EFD,
+                        w2_EDF,
+                        context,
+                    )
+                _rtol, _atol, relative_l2, cosine = _blockscaled_tolerance(
+                    policy.format,
+                    "fwd",
+                )
+                self.assertLess(_relative_l2(actual_TD, expected_TD), relative_l2)
+                self.assertGreater(_cosine_similarity(actual_TD, expected_TD), cosine)
+
+    def test_mxfp8_mega_stage_all_prefill_matches_wave_schedule(self) -> None:
+        """Staging every W13 tile first gives the wave schedule's exact output at prefill rows.
+
+        The policy is forced both ways on one GPU: 8192 tokens at top-2 make 16384
+        routed rows, over a hundred M tiles of interleaved fused-SwiGLU W13. About 30%
+        of routes and all of token 0 are -1. Token 0's row must be exactly 0.
+        """
+        policy = dist_moe.BlockScaledConfig(pipeline="mega")
+        context, case_a, _, w13_EFD, w2_EDF = self._create_case(
+            num_experts=64, num_tokens=8192, block_scaled=policy
+        )
+        x_TD, topk_expert_ids_TK, topk_scores_TK = case_a
+        generator = torch.Generator(device="cuda").manual_seed(0)
+        padded_TK = (
+            torch.rand(topk_expert_ids_TK.shape, device="cuda", generator=generator)
+            < 0.3
+        )
+        padded_TK[0] = True
+        case_a = (
+            x_TD,
+            topk_expert_ids_TK.masked_fill(padded_TK, -1),
+            topk_scores_TK.masked_fill(padded_TK, 0.0),
+        )
+        weights = (
+            dist_moe.prepare_block_scaled_weight(
+                w13_EFD, policy, inference=True, fuse_swiglu=True
+            ),
+            dist_moe.prepare_block_scaled_weight(w2_EDF, policy, inference=True),
+        )
+        get_kernel = chunked_mega_impl._get_chunked_kernel
+        outputs, stage_all_kernels = [], []
+
+        def record_kernel(*args, **kwargs):
+            kernel = get_kernel(*args, **kwargs)
+            stage_all_kernels.append(kernel.STAGE_ALL_FC13)
+            return kernel
+
+        for forced in (False, True):
+            with (
+                mock.patch.object(
+                    chunked_mega_impl,
+                    "_stage_all_fc13",
+                    lambda forced=forced, **_: forced,
+                ),
+                mock.patch.object(
+                    chunked_mega_impl, "_get_chunked_kernel", record_kernel
+                ),
+                torch.no_grad(),
+            ):
+                outputs.append(dist_moe.routed_experts(*case_a, *weights, context))
+            self.assertEqual(stage_all_kernels[-1], forced)
+        torch.testing.assert_close(outputs[1], outputs[0], rtol=0, atol=0)
+        self.assertEqual(torch.count_nonzero(outputs[1][0]).item(), 0)
+
+    def test_mxfp8_mega_inference_sparse_experts_match_reference(self) -> None:
+        """Mega finds the right expert after runs of empty experts.
+
+        Rows only in experts 0, 5, 6, 40 and 63 of 64. Fused-SwiGLU weights select the
+        decode schedule. Empty experts 7-39 take two 32-wide skip steps, and the last
+        expert has rows. Two routes and all of token 7 are -1. Token 7's row must be
+        exactly 0. Within MXFP8 tolerance of the dense reference.
+        """
+        policy = dist_moe.BlockScaledConfig(pipeline="mega")
+        context, case_a, _, w13_EFD, w2_EDF = self._create_case(
+            num_experts=64, num_tokens=40, block_scaled=policy
+        )
+        x_TD, _, topk_scores_TK = case_a
+        used = torch.tensor([0, 5, 6, 40, 63], device="cuda")
+        topk_expert_ids_TK = used[(torch.arange(40)[:, None] + torch.arange(2)) % 5]
+        topk_expert_ids_TK[3, 1] = -1
+        topk_expert_ids_TK[7] = -1
+        topk_scores_TK = topk_scores_TK.masked_fill(topk_expert_ids_TK < 0, 0.0)
+        weights = (
+            dist_moe.prepare_block_scaled_weight(
+                w13_EFD, policy, inference=True, fuse_swiglu=True
+            ),
+            dist_moe.prepare_block_scaled_weight(w2_EDF, policy, inference=True),
+        )
+        get_kernel = chunked_mega_impl._get_chunked_kernel
+        kernels = []
+
+        def record_kernel(*args, **kwargs):
+            kernels.append(get_kernel(*args, **kwargs))
+            return kernels[-1]
+
+        with (
+            mock.patch.object(chunked_mega_impl, "_get_chunked_kernel", record_kernel),
+            torch.no_grad(),
+        ):
+            actual_TD = dist_moe.routed_experts(
+                x_TD, topk_expert_ids_TK, topk_scores_TK, *weights, context
+            )
+        # The skip compiles only into stage-all, swapped, one-N-cluster kernels.
+        self.assertEqual(
+            {
+                (kernel.STAGE_ALL_FC13, kernel.SWAP_AB, kernel.num_n_clusters)
+                for kernel in kernels
+            },
+            {(True, True, 1)},
+        )
+        expected_TD = _reference_moe(
+            x_TD, topk_expert_ids_TK, topk_scores_TK, w13_EFD, w2_EDF
+        )
+        _rtol, _atol, relative_l2, cosine = _blockscaled_tolerance(policy.format, "fwd")
+        self.assertLess(_relative_l2(actual_TD, expected_TD), relative_l2)
+        self.assertGreater(_cosine_similarity(actual_TD, expected_TD), cosine)
+        self.assertEqual(torch.count_nonzero(actual_TD[7]).item(), 0)
+
+    def test_blockscaled_mega_decode_gather_places_row_scales(self) -> None:
+        """Mega's decode gather puts every row's scale bytes in the right place.
+
+        40 tokens over 64 experts, so most gather blocks are padding. Each (token,
+        scale block) gets a power of two that repeats every 7 blocks, so a scale byte
+        in the wrong row, or 8 or 16 scale columns off, moves its block by at least 2x:
+
+            MXFP8, hidden 2048: 64 scale columns, so a row spans several 16-byte loads
+            NVFP4, hidden 768:  48 scale columns, so 3 loads read scales and no byte
+                                from column 48 on (the per-token global scale) is stored
+
+        Output within each format's tolerance of the dense reference.
+        """
+        for block_format, hidden_dim, scale_block in (
+            (dist_moe.BlockScaledFormat.MXFP8_E4M3, 2048, 32),
+            (dist_moe.BlockScaledFormat.NVFP4, 768, 16),
+        ):
+            with self.subTest(format=block_format):
+                policy = dist_moe.BlockScaledConfig(
+                    format=block_format, pipeline="mega"
+                )
+                context, case_a, _, w13_EFD, w2_EDF = self._create_case(
+                    num_experts=64,
+                    num_tokens=40,
+                    hidden_dim=hidden_dim,
+                    block_scaled=policy,
+                )
+                x_TD, topk_expert_ids_TK, topk_scores_TK = case_a
+                block_D = torch.arange(hidden_dim, device="cuda") // scale_block
+                token_T1 = torch.arange(x_TD.shape[0], device="cuda")[:, None]
+                x_TD = x_TD * torch.exp2(((block_D + token_T1) % 7 - 3).float()).to(
+                    x_TD.dtype
+                )
+                weights = (
+                    dist_moe.prepare_block_scaled_weight(
+                        w13_EFD, policy, inference=True, fuse_swiglu=True
+                    ),
+                    dist_moe.prepare_block_scaled_weight(
+                        w2_EDF, policy, inference=True
+                    ),
+                )
+                with torch.no_grad():
+                    actual_TD = dist_moe.routed_experts(
+                        x_TD, topk_expert_ids_TK, topk_scores_TK, *weights, context
+                    )
+                expected_TD = _reference_moe(
+                    x_TD, topk_expert_ids_TK, topk_scores_TK, w13_EFD, w2_EDF
+                )
+                _rtol, _atol, relative_l2, cosine = _blockscaled_tolerance(
+                    policy.format, "fwd"
+                )
+                self.assertLess(_relative_l2(actual_TD, expected_TD), relative_l2)
+                self.assertGreater(_cosine_similarity(actual_TD, expected_TD), cosine)
+
+    def test_mxfp8_inference_accepts_rmsnorm_weight(self) -> None:
+        """Registered MXFP8 inference with a weighted RMSNorm matches eager bitwise."""
+        for pipeline, fuse_swiglu in (("staged", False), ("mega", True)):
+            with self.subTest(pipeline=pipeline):
+                policy = dist_moe.BlockScaledConfig(pipeline=pipeline)
+                context, case_a, _, w13_EFD, w2_EDF = self._create_case(
+                    inference=True, block_scaled=policy
+                )
+                weights = (
+                    dist_moe.prepare_block_scaled_weight(
+                        w13_EFD, policy, inference=True, fuse_swiglu=fuse_swiglu
+                    ),
+                    dist_moe.prepare_block_scaled_weight(
+                        w2_EDF, policy, inference=True
+                    ),
+                )
+                norm = partial(
+                    dist_moe.RMSNormPostprocess,
+                    eps=1e-6,
+                    norm_output_dtype=torch.float32,
+                    output_dtype=torch.bfloat16,
+                    weight=torch.randn_like(case_a[0][0]),  # [D]
+                    gain_center=1.0,
+                )
+                outputs = []
+                # An observer makes the call run eagerly. The eager path already
+                # resolves the postprocess in inference mode, so it is the reference.
+                for observer in (None, lambda _value: None):
+                    options = dist_moe.ExecutionOptions(
+                        experts_output_postprocess=norm(
+                            observe_expert_output_fn=observer
+                        )
+                    )
+                    with torch.no_grad():
+                        outputs.append(
+                            dist_moe.routed_experts(
+                                *case_a, *weights, context, options=options
+                            )
+                        )
                 torch.testing.assert_close(outputs[0], outputs[1], rtol=0, atol=0)
 
     def test_blockscaled_modes_are_visible_to_non_strict_tracing(self) -> None:
@@ -3763,6 +4713,26 @@ class DistMoeKernelTest(unittest.TestCase):
                 False,
                 None,
                 "swiglu",
+            ),
+            (
+                "mxfp8_situ_glu_staged",
+                dist_moe.BlockScaledConfig(
+                    format=dist_moe.BlockScaledFormat.MXFP8_E4M3,
+                    pipeline="staged",
+                ),
+                False,
+                None,
+                "situ_glu",
+            ),
+            (
+                "mxfp8_situ_glu_mega",
+                dist_moe.BlockScaledConfig(
+                    format=dist_moe.BlockScaledFormat.MXFP8_E4M3,
+                    pipeline="mega",
+                ),
+                False,
+                None,
+                "situ_glu",
             ),
             (
                 "nvfp4_staged",
@@ -3933,6 +4903,10 @@ class DistMoeKernelTest(unittest.TestCase):
                             rtol=0,
                             atol=0,
                         )
+                # Captured outputs retain their graphs; release them before the
+                # next policy reuses the device and mutable context registry.
+                del output_TD, graph_args, graphed
+                context.close()
 
     # The original benchmark shape needs more decoder programs than can run
     # concurrently, exposing any illegal overlap between packed H2 and BF16 H2.
@@ -5738,77 +6712,160 @@ class DistMoeKernelTest(unittest.TestCase):
             )
         self._assert_planner_reset(context.activation_buffer)
 
-    def test_bf16_callback_accumulates_closed_parameter_grad(self) -> None:
-        """Match callback padding sanitation and its closed parameter gradient."""
-        context, case_a, _, w13_EFD, w2_EDF = self._create_case(inference=False)
-        x_TD, topk_expert_ids_TK, topk_scores_TK = case_a
-        topk_expert_ids_TK = topk_expert_ids_TK.clone()
-        topk_expert_ids_TK[0] = -1
-        topk_scores_TK = topk_scores_TK.clone()
-        topk_scores_TK[0] = 0
-        actual_inputs = tuple(
-            tensor.detach().clone().requires_grad_()
-            for tensor in (x_TD, topk_scores_TK, w13_EFD, w2_EDF)
-        )
-        reference_inputs = tuple(
-            tensor.detach().clone().requires_grad_() for tensor in actual_inputs
-        )
-        scale_D = torch.randn(
-            x_TD.shape[-1],
-            dtype=x_TD.dtype,
-            device=x_TD.device,
-            requires_grad=True,
-        )
-        reference_scale_D = scale_D.detach().clone().requires_grad_()
+    def test_bf16_inference_presets_match_default(self) -> None:
+        """Every BF16 grouped-GEMM preset compiles and matches the default bitwise."""
+        context, case_a, _, w13_EFD, w2_EDF = self._create_case(inference=True)
+        with torch.no_grad():
+            expected_TD = dist_moe.routed_experts(*case_a, w13_EFD, w2_EDF, context)
+            for preset in get_args(dist_moe.Bf16GroupedGemmPreset):
+                with self.subTest(preset=preset):
+                    config = dataclasses.replace(
+                        context.config, bf16_grouped_gemm_preset=preset
+                    )
+                    preset_context = dist_moe.create_context(
+                        group=dist.group.WORLD, config=config
+                    )
+                    self.addCleanup(preset_context.close)
+                    actual_TD = dist_moe.routed_experts(
+                        *case_a, w13_EFD, w2_EDF, preset_context
+                    )
+                    torch.testing.assert_close(actual_TD, expected_TD, rtol=0, atol=0)
 
-        def callback(h3_MD: torch.Tensor) -> torch.Tensor:
-            """Require Dist-MoE to zero invalid callback-input rows."""
-            h3_TKD = h3_MD.view(*topk_expert_ids_TK.shape, -1)
-            self.assertEqual(
-                torch.count_nonzero(h3_TKD[topk_expert_ids_TK < 0]).item(),
-                0,
-            )
-            return h3_MD * scale_D
+    def test_callback_accumulates_closed_parameter_grad(self) -> None:
+        """Match callback padding sanitation and its closed parameter gradient.
 
-        actual_TD = dist_moe.routed_experts(
-            actual_inputs[0],
-            topk_expert_ids_TK,
-            actual_inputs[1],
-            actual_inputs[2],
-            actual_inputs[3],
-            context,
-            options=dist_moe.ExecutionOptions(
-                experts_output_postprocess=callback,
-                zero_out_padded_callback_inputs=True,
-            ),
-        )
-        expected_TD = _reference_moe(
-            reference_inputs[0],
-            topk_expert_ids_TK,
-            reference_inputs[1],
-            reference_inputs[2],
-            reference_inputs[3],
-            experts_output_postprocess=lambda h3_RD: h3_RD * reference_scale_D,
-        )
-        grad_output_TD = torch.randn_like(actual_TD)
-        actual_TD.backward(grad_output_TD)
-        expected_TD.backward(grad_output_TD)
-
-        torch.testing.assert_close(actual_TD, expected_TD, rtol=2e-2, atol=2e-2)
-        for name, actual, expected in zip(
-            ("x", "topk_scores", "w13", "w2", "callback_scale"),
-            (*actual_inputs, scale_D),
-            (*reference_inputs, reference_scale_D),
-            strict=True,
+        BF16 and MXFP8 must both pass zeroed route-wise ``[T * K, D]`` rows to
+        the callback. BF16 uses elementwise bounds; MXFP8 uses calibrated
+        relative-L2 and cosine bounds, with 32 tokens so the score gradient has
+        enough elements for a stable cosine.
+        """
+        for block_scaled, num_tokens in (
+            (None, 8),
+            (dist_moe.BlockScaledConfig(), 32),
         ):
-            torch.testing.assert_close(
-                actual.grad,
-                expected.grad,
-                rtol=3e-2,
-                atol=3e-2,
-                msg=lambda message, name=name: f"{name}: {message}",
-            )
-        self._assert_planner_reset(context.activation_buffer)
+            with self.subTest(block_scaled=block_scaled is not None):
+                context, case_a, _, w13_EFD, w2_EDF = self._create_case(
+                    num_tokens=num_tokens,
+                    inference=False,
+                    block_scaled=block_scaled,
+                )
+                x_TD, topk_expert_ids_TK, topk_scores_TK = case_a
+                topk_expert_ids_TK = topk_expert_ids_TK.clone()
+                topk_expert_ids_TK[0] = -1
+                topk_scores_TK = topk_scores_TK.clone()
+                topk_scores_TK[0] = 0
+                actual_inputs = tuple(
+                    tensor.detach().clone().requires_grad_()
+                    for tensor in (x_TD, topk_scores_TK, w13_EFD, w2_EDF)
+                )
+                reference_inputs = tuple(
+                    tensor.detach().clone().requires_grad_() for tensor in actual_inputs
+                )
+                scale_D = torch.randn(
+                    x_TD.shape[-1],
+                    dtype=x_TD.dtype,
+                    device=x_TD.device,
+                    requires_grad=True,
+                )
+                reference_scale_D = scale_D.detach().clone().requires_grad_()
+
+                def callback(
+                    h3_MD: torch.Tensor,
+                    topk_expert_ids_TK: torch.Tensor = topk_expert_ids_TK,
+                    scale_D: torch.Tensor = scale_D,
+                ) -> torch.Tensor:
+                    """Require Dist-MoE to zero invalid callback-input rows."""
+                    h3_TKD = h3_MD.view(*topk_expert_ids_TK.shape, -1)
+                    self.assertEqual(
+                        torch.count_nonzero(h3_TKD[topk_expert_ids_TK < 0]).item(),
+                        0,
+                    )
+                    return h3_MD * scale_D
+
+                actual_TD = dist_moe.routed_experts(
+                    actual_inputs[0],
+                    topk_expert_ids_TK,
+                    actual_inputs[1],
+                    actual_inputs[2],
+                    actual_inputs[3],
+                    context,
+                    options=dist_moe.ExecutionOptions(
+                        experts_output_postprocess=callback,
+                        zero_out_padded_callback_inputs=True,
+                    ),
+                )
+                expected_TD = _reference_moe(
+                    reference_inputs[0],
+                    topk_expert_ids_TK,
+                    reference_inputs[1],
+                    reference_inputs[2],
+                    reference_inputs[3],
+                    experts_output_postprocess=(
+                        lambda h3_RD, scale_D=reference_scale_D: h3_RD * scale_D
+                    ),
+                )
+                grad_output_TD = torch.randn_like(actual_TD)
+                actual_TD.backward(grad_output_TD)
+                expected_TD.backward(grad_output_TD)
+
+                pairs = [("output", "fwd", actual_TD, expected_TD)]
+                for name, actual, expected in zip(
+                    ("x", "topk_scores", "w13", "w2", "callback_scale"),
+                    (*actual_inputs, scale_D),
+                    (*reference_inputs, reference_scale_D),
+                    strict=True,
+                ):
+                    direction = "grad" if name in ("x", "topk_scores") else "wgrad"
+                    pairs.append((name, direction, actual.grad, expected.grad))
+                for name, direction, actual, expected in pairs:
+                    if block_scaled is None:
+                        tolerance = 2e-2 if name == "output" else 3e-2
+                        torch.testing.assert_close(
+                            actual,
+                            expected,
+                            rtol=tolerance,
+                            atol=tolerance,
+                            msg=lambda message, name=name: f"{name}: {message}",
+                        )
+                    else:
+                        _rtol, _atol, relative_l2, cosine = _blockscaled_tolerance(
+                            block_scaled.format,
+                            direction,
+                        )
+                        self.assertLess(
+                            _relative_l2(actual, expected), relative_l2, msg=name
+                        )
+                        self.assertGreater(
+                            _cosine_similarity(actual, expected), cosine, msg=name
+                        )
+                self._assert_planner_reset(context.activation_buffer)
+
+    def test_inference_callback_ignores_inplace_wgrad_accum(self) -> None:
+        """Inference with a callback runs with `inplace_wgrad_accum=True`.
+
+        The callback sends the call to the eager path. Integrations may keep
+        `inplace_wgrad_accum=True` in inference, where the weights don't need
+        grad and nothing runs backward. Passes if the output equals the same
+        call with the option off, bitwise, for BF16 and MXFP8.
+        """
+        for block_scaled in (None, dist_moe.BlockScaledConfig()):
+            with self.subTest(block_scaled=block_scaled is not None):
+                context, case_a, _, w13_EFD, w2_EDF = self._create_case(
+                    inference=True, block_scaled=block_scaled
+                )
+                outputs = []
+                for inplace_wgrad_accum in (False, True):
+                    options = dist_moe.ExecutionOptions(
+                        inplace_wgrad_accum=inplace_wgrad_accum,
+                        experts_output_postprocess=lambda h3_MD: h3_MD * 0.5,
+                    )
+                    with torch.no_grad():
+                        outputs.append(
+                            dist_moe.routed_experts(
+                                *case_a, w13_EFD, w2_EDF, context, options=options
+                            )
+                        )
+                torch.testing.assert_close(outputs[0], outputs[1], rtol=0, atol=0)
 
     def test_bf16_modes_are_visible_to_non_strict_tracing(self) -> None:
         """Trace BF16 training and inference through their registered ops."""
@@ -5837,17 +6894,23 @@ class DistMoeKernelTest(unittest.TestCase):
 
             return run
 
-        for inference, activation in (
-            (False, "swiglu"),
-            (True, "swiglu"),
-            (False, "situ_glu"),
-            (True, "situ_glu"),
+        for inference, activation, block_major in (
+            (False, "swiglu", False),
+            (True, "swiglu", False),
+            (False, "situ_glu", False),
+            (True, "situ_glu", False),
+            (True, "swiglu", True),
         ):
-            with self.subTest(inference=inference, activation=activation):
+            with self.subTest(
+                inference=inference, activation=activation, block_major=block_major
+            ):
                 context, case_a, case_b, w13, w2 = self._create_case(
                     inference=inference,
                     activation=activation,
                 )
+                if block_major:
+                    w13 = dist_moe.prepare_bf16_block_major_weight(w13)
+                    w2 = dist_moe.prepare_bf16_block_major_weight(w2)
                 if not inference:
                     for tensor in (case_a[0], case_a[2], w13, w2):
                         tensor.requires_grad_()
@@ -5864,6 +6927,18 @@ class DistMoeKernelTest(unittest.TestCase):
                     else torch.ops.dist_moe.bf16_forward.default
                 )
                 self.assertIn(expected_target, targets)
+                if block_major:
+                    (op_node,) = (
+                        node
+                        for node in traced.graph.nodes
+                        if node.target == expected_target
+                    )
+                    arg_names = [
+                        argument.name for argument in expected_target._schema.arguments
+                    ]
+                    self.assertIs(
+                        op_node.args[arg_names.index("block_major_weights")], True
+                    )
 
                 for x_TD, ids_TK, scores_TK in (case_a, case_b):
                     context.reset()
@@ -6051,6 +7126,8 @@ class DistMoeKernelTest(unittest.TestCase):
                     None,
                     7.0,
                     False,
+                    False,
+                    False,
                     context.context_id,
                 )
 
@@ -6073,6 +7150,8 @@ class DistMoeKernelTest(unittest.TestCase):
                 *storages[1:],
                 None,
                 7.0,
+                False,
+                False,
                 False,
                 context.context_id,
             )
@@ -6151,6 +7230,24 @@ class DistMoeKernelTest(unittest.TestCase):
                 ),
                 torch.ops.dist_moe.block_scaled_forward.default,
                 "swiglu",
+            ),
+            (
+                "mxfp8_mega",
+                dist_moe.BlockScaledConfig(pipeline="mega"),
+                torch.ops.dist_moe.block_scaled_forward.default,
+                "swiglu",
+            ),
+            (
+                "mxfp8_situ_glu_staged",
+                dist_moe.BlockScaledConfig(pipeline="staged"),
+                torch.ops.dist_moe.block_scaled_forward.default,
+                "situ_glu",
+            ),
+            (
+                "mxfp8_situ_glu_mega",
+                dist_moe.BlockScaledConfig(pipeline="mega"),
+                torch.ops.dist_moe.block_scaled_forward.default,
+                "situ_glu",
             ),
         )
         for name, block_scaled, forward_op, activation in cases:
@@ -6376,7 +7473,7 @@ class DistMoeKernelTest(unittest.TestCase):
     def _assert_mxfp8_training_effects_preserve_eager_bitwise(
         self,
         *,
-        activation: Literal["swiglu", "swiglu_clamped"],
+        activation: Literal["swiglu", "swiglu_clamped", "situ_glu"],
         pipeline: Literal["staged", "mega"],
         options: dist_moe.ExecutionOptions | None = None,
     ) -> None:
@@ -6681,6 +7778,20 @@ class DistMoeKernelTest(unittest.TestCase):
             pipeline="mega",
         )
 
+    def test_mxfp8_situ_glu_staged_effects_preserve_eager_bitwise(self) -> None:
+        """SiTU-GLU staged MXFP8 preserves effectful execution bitwise."""
+        self._assert_mxfp8_training_effects_preserve_eager_bitwise(
+            activation="situ_glu",
+            pipeline="staged",
+        )
+
+    def test_mxfp8_situ_glu_mega_effects_preserve_eager_bitwise(self) -> None:
+        """SiTU-GLU mega MXFP8 preserves effectful execution bitwise."""
+        self._assert_mxfp8_training_effects_preserve_eager_bitwise(
+            activation="situ_glu",
+            pipeline="mega",
+        )
+
     def test_blockscaled_training_context_no_grad_is_scratch_only(self) -> None:
         """No-grad staged/Mega evaluation leaves training slot state untouched."""
         for block_format in (
@@ -6840,17 +7951,22 @@ class DistMoeKernelTest(unittest.TestCase):
         self._assert_planner_reset(activation_buffer)
 
     def test_inference_cuda_graphs_replay_bounded_shapes(self) -> None:
-        """One context backs fixed CUDA graphs at multiple bounded T values."""
+        """One context backs fixed CUDA graphs at multiple bounded T values.
+
+        Expert-ID validation is on, so the fused publisher must accept the
+        padded token's -1 routes.
+        """
         context, case_a, case_b, w13, w2 = self._create_case()
         padded_case = tuple(tensor.clone() for tensor in case_b)
         padded_case[1][-1] = -1
         padded_case[2][-1] = 0
+        options = dist_moe.ExecutionOptions(validate_expert_ids=True)
         captures = []
         for num_tokens in (4, 8):
             static_inputs = tuple(
                 tensor[:num_tokens].contiguous().clone() for tensor in case_a
             )
-            dist_moe.routed_experts(*static_inputs, w13, w2, context)
+            dist_moe.routed_experts(*static_inputs, w13, w2, context, options=options)
             torch.cuda.synchronize()
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
@@ -6859,6 +7975,7 @@ class DistMoeKernelTest(unittest.TestCase):
                     w13,
                     w2,
                     context,
+                    options=options,
                 )
             captures.append((num_tokens, static_inputs, graph, captured_output))
 
@@ -7168,12 +8285,12 @@ class DistMoeKernelTest(unittest.TestCase):
 
     def test_bf16_situ_glu_matches_reference(self) -> None:
         """SiTU-GLU forward and backward match the FP32 PyTorch formula."""
-        situ_glu_beta = 3.5
-        situ_glu_linear_beta = 20.0
+        situ_glu_gate_beta = 3.5
+        situ_glu_up_beta = 20.0
         context, case_a, _, w13_EFD, w2_EDF = self._create_case(
             activation="situ_glu",
-            situ_glu_beta=situ_glu_beta,
-            situ_glu_linear_beta=situ_glu_linear_beta,
+            situ_glu_gate_beta=situ_glu_gate_beta,
+            situ_glu_up_beta=situ_glu_up_beta,
             inference=False,
         )
         x_TD, topk_expert_ids_TK, topk_scores_TK = case_a
@@ -7199,8 +8316,8 @@ class DistMoeKernelTest(unittest.TestCase):
             reference_inputs[2],
             reference_inputs[3],
             situ_glu=True,
-            situ_glu_beta=situ_glu_beta,
-            situ_glu_linear_beta=situ_glu_linear_beta,
+            situ_glu_gate_beta=situ_glu_gate_beta,
+            situ_glu_up_beta=situ_glu_up_beta,
         )
         grad_TD = torch.randn_like(actual_TD)
         actual_TD.backward(grad_TD)
@@ -7339,6 +8456,235 @@ class DistMoeKernelTest(unittest.TestCase):
                 expected.grad,
                 rtol=3e-2,
                 atol=3e-2,
+            )
+
+    def test_bf16_inference_block_major_weights_match_row_major(self) -> None:
+        """Prepared block-major weights give the row-major inference output exactly.
+
+        Cases:
+            the auto config at D = F = 256
+            D = 320, F = 192: a W2 N tail and three K blocks
+            every BF16 grouped-GEMM preset
+            a Python expert-output callback, which runs the eager path instead of
+                the registered operation
+        """
+        context, case_a, _, w13_EFD, w2_EDF = self._create_case()
+        x_TD, ids_TK, _ = case_a
+        torch.manual_seed(7)
+        norm_weight_D = torch.randn(256, device="cuda", dtype=torch.bfloat16)
+
+        def eager_rms_norm(h_MD: torch.Tensor) -> torch.Tensor:
+            return F.rms_norm(
+                h_MD.float(), (h_MD.shape[-1],), norm_weight_D.float()
+            ).to(h_MD.dtype)
+
+        cases = [
+            (case_a, w13_EFD, w2_EDF, context.config, None),
+            (case_a, w13_EFD, w2_EDF, context.config, eager_rms_norm),
+            *(
+                (
+                    case_a,
+                    w13_EFD,
+                    w2_EDF,
+                    dataclasses.replace(
+                        context.config, bf16_grouped_gemm_preset=preset
+                    ),
+                    None,
+                )
+                for preset in get_args(dist_moe.Bf16GroupedGemmPreset)
+            ),
+            (
+                (
+                    torch.randn(len(x_TD), 320, device="cuda").bfloat16(),
+                    ids_TK,
+                    case_a[2],
+                ),
+                torch.randn(4, 384, 320, device="cuda", dtype=torch.bfloat16) * 0.05,
+                torch.randn(4, 320, 192, device="cuda", dtype=torch.bfloat16) * 0.07,
+                dataclasses.replace(
+                    context.config, hidden_dim=320, intermediate_dim=192
+                ),
+                None,
+            ),
+        ]
+        for (x, ids, scores), w13, w2, config, postprocess in cases:
+            with self.subTest(
+                preset=config.bf16_grouped_gemm_preset,
+                hidden_dim=config.hidden_dim,
+                eager=postprocess is not None,
+            ):
+                case_context = dist_moe.create_context(
+                    group=dist.group.WORLD, config=config
+                )
+                self.addCleanup(case_context.close)
+                options = dist_moe.ExecutionOptions(
+                    experts_output_postprocess=postprocess
+                )
+                with torch.inference_mode():
+                    row_major_TD = dist_moe.routed_experts(
+                        x, ids, scores, w13, w2, case_context, options=options
+                    )
+                    block_major_TD = dist_moe.routed_experts(
+                        x,
+                        ids,
+                        scores,
+                        dist_moe.prepare_bf16_block_major_weight(w13),
+                        dist_moe.prepare_bf16_block_major_weight(w2),
+                        case_context,
+                        options=options,
+                    )
+                case_context.close()
+                torch.testing.assert_close(block_major_TD, row_major_TD, rtol=0, atol=0)
+
+    def test_bf16_block_major_weights_reject_unsupported_calls(self) -> None:
+        """Prepared BF16 weights need both operands, a BF16 inference context and no weight callback."""
+        context, case_a, _, w13_EFD, w2_EDF = self._create_case()
+        prepared_w13 = dist_moe.prepare_bf16_block_major_weight(w13_EFD)
+        prepared_w2 = dist_moe.prepare_bf16_block_major_weight(w2_EDF)
+        with self.assertRaisesRegex(TypeError, "both be PreparedBf16Weight"):
+            dist_moe.routed_experts(*case_a, prepared_w13, w2_EDF, context)
+        with self.assertRaisesRegex(ValueError, "weights_preprocess_fn"):
+            dist_moe.routed_experts(
+                *case_a,
+                prepared_w13,
+                prepared_w2,
+                context,
+                options=dist_moe.ExecutionOptions(
+                    weights_preprocess_fn=lambda weight: weight
+                ),
+            )
+        training_context, training_case, _, _, _ = self._create_case(inference=False)
+        with self.assertRaisesRegex(ValueError, "BF16 inference context"):
+            dist_moe.routed_experts(
+                *training_case, prepared_w13, prepared_w2, training_context
+            )
+
+    def test_bf16_inference_swap_ab_matches_default(self) -> None:
+        """Decode-sized swapped GEMMs give the default tiles' exact output.
+
+        The shared case has 4 rows per expert, so dispatch and combine build
+        swapped kernels on the single activation descriptor, with row-major and
+        block-major weights. Both outputs must equal the call with the gate off.
+        """
+        context, case_a, _, w13_EFD, w2_EDF = self._create_case()
+        block_w13 = dist_moe.prepare_bf16_block_major_weight(w13_EFD)
+        block_w2 = dist_moe.prepare_bf16_block_major_weight(w2_EDF)
+        get_kernel = dist_grouped_gemm_impl._get_dist_kernel
+        kernels = []
+
+        def record_kernel(*args, **kwargs):
+            kernels.append(get_kernel(*args, **kwargs))
+            return kernels[-1]
+
+        with torch.inference_mode():
+            with mock.patch.object(
+                grouped_gemm_config_impl,
+                "_decode_swap_ab_config",
+                lambda *args: None,
+            ):
+                default_TD = dist_moe.routed_experts(*case_a, w13_EFD, w2_EDF, context)
+            with mock.patch.object(
+                dist_grouped_gemm_impl, "_get_dist_kernel", record_kernel
+            ):
+                swapped_TD = dist_moe.routed_experts(*case_a, w13_EFD, w2_EDF, context)
+                block_TD = dist_moe.routed_experts(
+                    *case_a, block_w13, block_w2, context
+                )
+        context.close()
+        torch.testing.assert_close(swapped_TD, default_TD, rtol=0, atol=0)
+        torch.testing.assert_close(block_TD, default_TD, rtol=0, atol=0)
+        self.assertEqual(
+            {
+                (kernel.mode, kernel.block_major_weights)
+                for kernel in kernels
+                if kernel.SWAP_AB and kernel.SINGLE_ACTIVATION_TENSORMAP
+            },
+            {
+                (mode, block_major)
+                for mode in (
+                    dist_grouped_gemm_impl.DistGroupedGemmKernel.DISPATCH,
+                    dist_grouped_gemm_impl.DistGroupedGemmKernel.COMBINE,
+                )
+                for block_major in (False, True)
+            },
+        )
+
+    def test_bf16_inference_interleaved_w13_matches_row_major(self) -> None:
+        """The dispatch-epilogue SwiGLU of interleaved W13 is bitwise exact.
+
+        Row-major weights with the standalone SwiGLU vs prepared weights with
+        W13 gate/up rows interleaved (``fuse_swiglu=True``). Cases: swapped
+        decode tiles (auto config), clamped SwiGLU, a Python expert-output
+        callback (the eager path), a 128-row preset and a 2-CTA preset (2-CTA
+        tiles are auto at 2048+ tokens per GPU) with 300 rows per expert, so
+        CTA rank 1 and MMA atom 1 store rows too.
+        """
+        norm_weight_D = torch.randn(256, device="cuda", dtype=torch.bfloat16)
+
+        def eager_rms_norm(h_MD: torch.Tensor) -> torch.Tensor:
+            return F.rms_norm(
+                h_MD.float(), (h_MD.shape[-1],), norm_weight_D.float()
+            ).to(h_MD.dtype)
+
+        for activation, preset, num_tokens, postprocess in (
+            ("swiglu", None, 8, None),
+            ("swiglu_clamped", None, 8, None),
+            ("swiglu", None, 8, eager_rms_norm),
+            ("swiglu", "1cta1mma_bm128_bn128", 8, None),
+            ("swiglu", "2cta2mma_bm512_bn256", 600, None),
+        ):
+            with self.subTest(
+                activation=activation, preset=preset, eager=postprocess is not None
+            ):
+                context, (x, ids, scores), _, w13, w2 = self._create_case(
+                    activation=activation, num_tokens=num_tokens
+                )
+                case_context = dist_moe.create_context(
+                    group=dist.group.WORLD,
+                    config=dataclasses.replace(
+                        context.config, bf16_grouped_gemm_preset=preset
+                    ),
+                )
+                self.addCleanup(case_context.close)
+                options = dist_moe.ExecutionOptions(
+                    experts_output_postprocess=postprocess
+                )
+                with torch.inference_mode():
+                    row_major_TD = dist_moe.routed_experts(
+                        x, ids, scores, w13, w2, case_context, options=options
+                    )
+                    fused_TD = dist_moe.routed_experts(
+                        x,
+                        ids,
+                        scores,
+                        dist_moe.prepare_bf16_block_major_weight(w13, fuse_swiglu=True),
+                        dist_moe.prepare_bf16_block_major_weight(w2),
+                        case_context,
+                        options=options,
+                    )
+                context.close()
+                case_context.close()
+                torch.testing.assert_close(fused_TD, row_major_TD, rtol=0, atol=0)
+
+    def test_bf16_interleaved_w13_rejects_situ_glu_and_w2(self) -> None:
+        """Interleaved W13 runs SwiGLU only, and an interleaved weight cannot be W2."""
+        context, case_a, _, w13, w2 = self._create_case(activation="situ_glu")
+        with self.assertRaisesRegex(ValueError, "activation=situ_glu"):
+            dist_moe.routed_experts(
+                *case_a,
+                dist_moe.prepare_bf16_block_major_weight(w13, fuse_swiglu=True),
+                dist_moe.prepare_bf16_block_major_weight(w2),
+                context,
+            )
+        swiglu_context, swiglu_case, _, w13, w2 = self._create_case(
+            hidden_dim=256, intermediate_dim=256
+        )
+        with self.assertRaisesRegex(ValueError, "cannot be used as W2"):
+            dist_moe.routed_experts(
+                *swiglu_case,
+                dist_moe.prepare_bf16_block_major_weight(w13),
+                dist_moe.prepare_bf16_block_major_weight(w2, fuse_swiglu=True),
+                swiglu_context,
             )
 
     def test_two_saved_layers_match_reference_without_recompute(self) -> None:
@@ -7520,8 +8866,8 @@ class DistMoeTwoRankTest(unittest.TestCase):
         activation: Literal["swiglu", "swiglu_clamped", "situ_glu"] = "swiglu",
         swiglu_alpha: float = 1.702,
         swiglu_limit: float = 7.0,
-        situ_glu_beta: float = 4.0,
-        situ_glu_linear_beta: float = 25.0,
+        situ_glu_gate_beta: float = 4.0,
+        situ_glu_up_beta: float = 25.0,
         reference_output_scale: float = 1.0,
         reference_postprocess_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
         repeat_execution: bool = False,
@@ -7536,6 +8882,8 @@ class DistMoeTwoRankTest(unittest.TestCase):
         reference_moe: Callable[..., torch.Tensor] = _reference_moe,
         fwd_tolerance_override: tuple[float, float, float, float] | None = None,
         grad_tolerance_override: tuple[float, float, float, float] | None = None,
+        skewed_routing: bool = False,
+        device_scratch_capacity_factor: float = 1.0,
     ) -> None:
         """Run one precision through real peer dispatch and combine paths.
 
@@ -7547,8 +8895,8 @@ class DistMoeTwoRankTest(unittest.TestCase):
             activation: SwiGLU variant used by the expert MLP.
             swiglu_alpha: Sigmoid multiplier for clamped SwiGLU.
             swiglu_limit: Preactivation bound for clamped SwiGLU.
-            situ_glu_beta: Gate tanh bound for SiTU-GLU.
-            situ_glu_linear_beta: Up-projection tanh bound for SiTU-GLU.
+            situ_glu_gate_beta: Gate tanh bound for SiTU-GLU.
+            situ_glu_up_beta: Up-projection tanh bound for SiTU-GLU.
             reference_output_scale: Factor applied by an expert-output callback.
             reference_postprocess_fn: Optional reference route-wise transform.
             repeat_execution: Whether to repeat training on the same context.
@@ -7567,6 +8915,11 @@ class DistMoeTwoRankTest(unittest.TestCase):
                 bounds replacing the format defaults.
             grad_tolerance_override: Optional rtol, atol, relative-L2, and
                 cosine bounds replacing every gradient format default.
+            skewed_routing: Whether to send 1.5x the balanced rows to rank
+                zero and check that the saved routing pointer tables have
+                receive-capacity length, below the topology worst case.
+            device_scratch_capacity_factor: Receive capacity relative to
+                balanced routing.
         """
         rank = dist.get_rank()
         device = torch.device("cuda", rank)
@@ -7584,6 +8937,18 @@ class DistMoeTwoRankTest(unittest.TestCase):
             (first_expert, (first_expert + num_local_experts) % num_experts),
             dim=1,
         ).to(torch.int64)
+        if skewed_routing:
+            # Half the tokens route both copies to rank zero's experts {0, 1};
+            # the rest alternate (0, 2) and (1, 3). Rank zero receives 384
+            # rows (1.5x balanced), 192 per expert.
+            local_token = torch.arange(num_tokens, device=device)
+            first_expert = torch.where(
+                local_token < num_tokens // 2, 0, local_token % 2
+            )
+            second_expert = torch.where(
+                local_token < num_tokens // 2, 1, first_expert + num_local_experts
+            )
+            ids = torch.stack((first_expert, second_expert), dim=1).to(torch.int64)
         if rank == padding_rank:
             ids.fill_(-1)
 
@@ -7659,19 +9024,20 @@ class DistMoeTwoRankTest(unittest.TestCase):
             "activation": activation,
             "swiglu_alpha": swiglu_alpha,
             "swiglu_limit": swiglu_limit,
-            "situ_glu_beta": situ_glu_beta,
-            "situ_glu_linear_beta": situ_glu_linear_beta,
+            "situ_glu_gate_beta": situ_glu_gate_beta,
+            "situ_glu_up_beta": situ_glu_up_beta,
             "wgrad_dtype": None if accumulate_execution else wgrad_dtype,
         }
         if block_scaled is None:
             config = dist_moe.Config(
                 **common_config,
-                device_scratch_capacity_factor=1.0,
+                device_scratch_capacity_factor=device_scratch_capacity_factor,
                 activation_slot_bytes=None,
             )
         else:
             config = dist_moe.Config(
                 **common_config,
+                device_scratch_capacity_factor=device_scratch_capacity_factor,
                 block_scaled=block_scaled,
                 inference=inference,
             )
@@ -7710,6 +9076,41 @@ class DistMoeTwoRankTest(unittest.TestCase):
                 )
             if rank == padding_rank:
                 self.assertEqual(torch.count_nonzero(actual).item(), 0)
+            if skewed_routing:
+                assert context.memory_plan is not None
+                capacity = context.memory_plan.total_scratch_capacity_rows
+                m_multiple_of = 0 if block_scaled is None else 128
+                worst_case = routing_metadata_impl._routing_ptrs_size(
+                    world_size=self.world_size,
+                    num_tokens=num_tokens,
+                    topk=top_k,
+                    num_local_experts=num_local_experts,
+                    m_multiple_of=m_multiple_of,
+                )
+                rank_zero_rows = torch.bincount(
+                    _all_gather_cat(ids).flatten(), minlength=num_experts
+                )[:num_local_experts]
+                if m_multiple_of:
+                    rank_zero_rows = (
+                        torch.div(
+                            rank_zero_rows + m_multiple_of - 1,
+                            m_multiple_of,
+                            rounding_mode="floor",
+                        )
+                        * m_multiple_of
+                    )
+                # Rank zero fills every pointer entry. Training saves three
+                # tables at capacity length rather than worst-case length;
+                # forward-only execution intentionally saves no autograd state.
+                self.assertEqual(int(rank_zero_rows.sum()), capacity)
+                self.assertLess(capacity, worst_case)
+                saved_lengths = _saved_int64_vector_lengths(actual)
+                self.assertEqual(
+                    saved_lengths.count(capacity),
+                    0 if inference else 3,
+                    saved_lengths,
+                )
+                self.assertNotIn(worst_case, saved_lengths)
 
             global_actual = _all_gather_cat(actual.detach())
             global_x = _all_gather_cat(x.detach()).requires_grad_()
@@ -7729,8 +9130,8 @@ class DistMoeTwoRankTest(unittest.TestCase):
                 swiglu_alpha=swiglu_alpha,
                 swiglu_limit=swiglu_limit,
                 situ_glu=activation == "situ_glu",
-                situ_glu_beta=situ_glu_beta,
-                situ_glu_linear_beta=situ_glu_linear_beta,
+                situ_glu_gate_beta=situ_glu_gate_beta,
+                situ_glu_up_beta=situ_glu_up_beta,
             )
             reference = reference * reference_output_scale
             if fwd_tolerance_override is not None:
@@ -7938,6 +9339,216 @@ class DistMoeTwoRankTest(unittest.TestCase):
                 )
 
     @with_comms
+    def test_bf16_inference_single_activation_tensormap_matches_per_group(self) -> None:
+        """One A descriptor per CTA gives the per-group descriptors' exact output.
+
+        Two ranks, BF16 inference, the auto (one-CTA) config. Routing is uneven:
+        expert 0 gets more than one 64-row tile, most experts get no rows, rank 1
+        sends nothing in one case, and NaN tokens sit next to valid ones, so tile
+        tails load other experts' rows, including NaN rows. Valid outputs must be
+        bitwise equal to the same call with per-group descriptors, and both GEMMs
+        must have used the single descriptor. Forced swapped tiles (2 to 180 rows
+        per expert) must match too: the only swapped combine over real peers. No
+        other test runs BF16 inference over real peers.
+        """
+        rank = dist.get_rank()
+        device = torch.device("cuda", rank)
+        num_experts, top_k, hidden_dim, intermediate_dim = 16, 4, 256, 256
+        config = dist_moe.Config(
+            max_num_local_input_tokens=128,
+            num_experts=num_experts,
+            hidden_dim=hidden_dim,
+            intermediate_dim=intermediate_dim,
+            top_k=top_k,
+            max_moe_layers_per_activation_slot=1,
+            device_scratch_capacity_factor=float(self.world_size),
+            inference=True,
+        )
+        context = dist_moe.create_context(group=dist.group.WORLD, config=config)
+        generator = torch.Generator(device=device).manual_seed(11)
+        num_local_experts = num_experts // self.world_size
+        w13 = (
+            torch.randn(
+                num_local_experts,
+                2 * intermediate_dim,
+                hidden_dim,
+                device=device,
+                generator=generator,
+            )
+            .mul_(hidden_dim**-0.5)
+            .bfloat16()
+        )
+        w2 = (
+            torch.randn(
+                num_local_experts,
+                hidden_dim,
+                intermediate_dim,
+                device=device,
+                generator=generator,
+            )
+            .mul_(intermediate_dim**-0.5)
+            .bfloat16()
+        )
+        get_kernel = dist_grouped_gemm_impl._get_dist_kernel
+        single_flags = []
+
+        def record_kernel(*args, **kwargs):
+            single_flags.append((kwargs["mode"], kwargs["single_activation_tensormap"]))
+            return get_kernel(*args, **kwargs)
+
+        swap_config = "1cta1mma_bm128_bn32_bk128_swap_ab"
+
+        def per_group_kernel(*args, **kwargs):
+            kwargs["single_activation_tensormap"] = False
+            return get_kernel(*args, **kwargs)
+
+        # (tokens per rank, experts every token picks, rank-1 sends nothing)
+        for num_tokens, picks, rank1_empty in (
+            (90, (0, 3, 9, 14), False),
+            (1, (0, 7, 8, 15), False),
+            (33, (0, 1, 2, 3), True),
+        ):
+            x = torch.randn(
+                num_tokens, hidden_dim, device=device, generator=generator
+            ).bfloat16()
+            x[1::5] = float("nan")
+            ids = torch.tensor(picks, device=device).expand(num_tokens, -1).clone()
+            scores = torch.rand(
+                num_tokens, top_k, device=device, generator=generator
+            ).softmax(dim=-1)
+            if rank1_empty and rank == 1:
+                ids.fill_(-1)
+                scores.zero_()
+            single_flags.clear()
+            # Per-group descriptors exist for non-swapped tiles only.
+            with (
+                torch.inference_mode(),
+                mock.patch.object(
+                    grouped_gemm_config_impl,
+                    "_decode_swap_ab_config",
+                    lambda *args: None,
+                ),
+            ):
+                with mock.patch.object(
+                    dist_grouped_gemm_impl, "_get_dist_kernel", record_kernel
+                ):
+                    single = dist_moe.routed_experts(x, ids, scores, w13, w2, context)
+                with mock.patch.object(
+                    dist_grouped_gemm_impl, "_get_dist_kernel", per_group_kernel
+                ):
+                    per_group = dist_moe.routed_experts(
+                        x, ids, scores, w13, w2, context
+                    )
+            # Forced swapped tiles (2 to 180 rows per expert, up to six 32-token
+            # tiles) must give the single descriptor's output too.
+            with (
+                torch.inference_mode(),
+                mock.patch.object(
+                    grouped_gemm_config_impl,
+                    "_decode_swap_ab_config",
+                    lambda *args: swap_config,
+                ),
+            ):
+                swapped = dist_moe.routed_experts(x, ids, scores, w13, w2, context)
+            self.assertTrue(single_flags and all(flag for _, flag in single_flags))
+            valid = torch.isfinite(x).all(dim=1)
+            self.assertTrue(torch.isfinite(single[valid]).all())
+            torch.testing.assert_close(single[valid], per_group[valid], rtol=0, atol=0)
+            torch.testing.assert_close(swapped[valid], single[valid], rtol=0, atol=0)
+        context.close()
+
+    @with_comms
+    def test_bf16_training_single_activation_tensormap_matches_per_group(self) -> None:
+        """Training with a one-CTA preset: one A descriptor gives the per-group result.
+
+        Two ranks, BF16 training, preset `1cta1mma_bm128_bn128`. Expert 0 gets
+        320 rows on each rank (a partial third 128-row tile), so tile tails load
+        other experts' rows. The output and the x, scores, W13 and W2 gradients
+        must be bitwise equal to the same call with per-group descriptors, and
+        every forward GEMM must have used the single descriptor.
+        """
+        rank = dist.get_rank()
+        device = torch.device("cuda", rank)
+        num_experts, top_k, hidden_dim, intermediate_dim = 16, 4, 256, 256
+        num_tokens = 160
+        config = dist_moe.Config(
+            max_num_local_input_tokens=num_tokens,
+            num_experts=num_experts,
+            hidden_dim=hidden_dim,
+            intermediate_dim=intermediate_dim,
+            top_k=top_k,
+            max_moe_layers_per_activation_slot=1,
+            device_scratch_capacity_factor=float(self.world_size),
+            bf16_grouped_gemm_preset="1cta1mma_bm128_bn128",
+        )
+        context = dist_moe.create_context(group=dist.group.WORLD, config=config)
+        generator = torch.Generator(device=device).manual_seed(13)
+        num_local_experts = num_experts // self.world_size
+        x = torch.randn(
+            num_tokens, hidden_dim, device=device, generator=generator
+        ).bfloat16()
+        ids = torch.tensor((0, 3, 9, 14), device=device).expand(num_tokens, -1).clone()
+        scores = torch.rand(
+            num_tokens, top_k, device=device, generator=generator
+        ).softmax(dim=-1)
+        w13 = (
+            torch.randn(
+                num_local_experts,
+                2 * intermediate_dim,
+                hidden_dim,
+                device=device,
+                generator=generator,
+            )
+            .mul_(hidden_dim**-0.5)
+            .bfloat16()
+        )
+        w2 = (
+            torch.randn(
+                num_local_experts,
+                hidden_dim,
+                intermediate_dim,
+                device=device,
+                generator=generator,
+            )
+            .mul_(intermediate_dim**-0.5)
+            .bfloat16()
+        )
+        grad_output = torch.randn(
+            num_tokens, hidden_dim, device=device, generator=generator
+        ).bfloat16()
+        get_kernel = dist_grouped_gemm_impl._get_dist_kernel
+        fprop_flags = []
+
+        def record_kernel(*args, **kwargs):
+            if kwargs["problem_type"] == grouped_gemm_impl._FPROP:
+                fprop_flags.append(kwargs["single_activation_tensormap"])
+            return get_kernel(*args, **kwargs)
+
+        def per_group_kernel(*args, **kwargs):
+            kwargs["single_activation_tensormap"] = False
+            return get_kernel(*args, **kwargs)
+
+        def forward_backward(kernel) -> tuple[torch.Tensor, ...]:
+            inputs = [t.clone().requires_grad_() for t in (x, scores, w13, w2)]
+            x_TD, scores_TK, w13_EFD, w2_EDF = inputs
+            with mock.patch.object(dist_grouped_gemm_impl, "_get_dist_kernel", kernel):
+                output = dist_moe.routed_experts(
+                    x_TD, ids, scores_TK, w13_EFD, w2_EDF, context
+                )
+                output.backward(grad_output)
+            return (output.detach(), *(t.grad for t in inputs))
+
+        single = forward_backward(record_kernel)
+        per_group = forward_backward(per_group_kernel)
+        self.assertTrue(fprop_flags and all(fprop_flags))
+        for name, actual, expected in zip(
+            ("output", "x", "scores", "w13", "w2"), single, per_group
+        ):
+            with self.subTest(tensor=name):
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        context.close()
+
+    @with_comms
     def test_fully_padded_rank_exercises_peer_paths(self) -> None:
         """A rank with only `-1` routes contributes no BF16/MXFP8 work."""
         for block_scaled in (None, dist_moe.BlockScaledConfig()):
@@ -7948,13 +9559,42 @@ class DistMoeTwoRankTest(unittest.TestCase):
                 )
 
     @with_comms
+    def test_skewed_routing_fills_receive_capacity(self) -> None:
+        """Fill rank zero's receive capacity exactly and match the reference.
+
+        Routing pointer tables saved for backward are sized to the receive
+        capacity, not the topology worst case. Rank zero receives 1.5x the
+        balanced rows with a 1.5 capacity factor, so BF16 uses all 384
+        pointer entries and MXFP8/NVFP4 use all 512 padded entries (worst
+        cases 512 and 768). BF16/MXFP8 output and gradients use the standard
+        reference tolerances; the decode-focused NVFP4 case is forward-only.
+        """
+        for block_scaled, inference in (
+            (None, False),
+            (dist_moe.BlockScaledConfig(), False),
+            (
+                dist_moe.BlockScaledConfig(format=dist_moe.BlockScaledFormat.NVFP4),
+                True,
+            ),
+        ):
+            with self.subTest(
+                block_format=None if block_scaled is None else block_scaled.format
+            ):
+                self._run_two_rank_numerics(
+                    block_scaled,
+                    skewed_routing=True,
+                    device_scratch_capacity_factor=1.5,
+                    inference=inference,
+                )
+
+    @with_comms
     def test_bf16_situ_glu_exercises_peer_paths(self) -> None:
         """Match SiTU-GLU output and gradients over real peer paths."""
         self._run_two_rank_numerics(
             None,
             activation="situ_glu",
-            situ_glu_beta=4.0,
-            situ_glu_linear_beta=25.0,
+            situ_glu_gate_beta=4.0,
+            situ_glu_up_beta=25.0,
             repeat_execution=True,
         )
 
@@ -8028,6 +9668,26 @@ class DistMoeTwoRankTest(unittest.TestCase):
         )
 
     @with_comms
+    def test_mxfp8_situ_glu_matches_reference(self) -> None:
+        """Match staged and mega MXFP8 SiTU-GLU over real peer paths."""
+        for pipeline in ("staged", "mega"):
+            for situ_glu_gate_beta, situ_glu_up_beta in ((4.0, 25.0), (3.5, 20.0)):
+                with self.subTest(
+                    pipeline=pipeline,
+                    situ_glu_gate_beta=situ_glu_gate_beta,
+                    situ_glu_up_beta=situ_glu_up_beta,
+                ):
+                    self._run_two_rank_numerics(
+                        dist_moe.BlockScaledConfig(
+                            format=dist_moe.BlockScaledFormat.MXFP8_E4M3,
+                            pipeline=pipeline,
+                        ),
+                        activation="situ_glu",
+                        situ_glu_gate_beta=situ_glu_gate_beta,
+                        situ_glu_up_beta=situ_glu_up_beta,
+                    )
+
+    @with_comms
     def test_post_expert_rmsnorm_exercises_peer_paths(self) -> None:
         """Bound fused-RMSNorm output and gradients across training backends.
 
@@ -8078,6 +9738,196 @@ class DistMoeTwoRankTest(unittest.TestCase):
                     reference_postprocess_fn=reference_rmsnorm,
                     accumulate_execution=inplace_wgrad_accum,
                 )
+
+    @with_comms
+    def test_mxfp8_mega_prefill_schedule_ignores_scratch_capacity_factor(self) -> None:
+        """A larger scratch capacity factor, a memory setting, keeps the Mega schedule.
+
+        12288 tokens per rank at top-2 route 3072 rows to each of the 8 experts on
+        a rank: 6 chunks of 512 rows. The receive capacity grows with the factor:
+
+            factor 1: 3200 rows (6.25 chunks)    cross-group lead window on
+            factor 2: 6272 rows (12.25 chunks)   the same window, bit-equal output
+
+        The lead window exists only in the wave schedule, so the test forces the
+        wave schedule: on GB300, these dims at EP 2 pick stage-all (`_stage_all_fc13`).
+        """
+        rank = dist.get_rank()
+        device = torch.device("cuda", rank)
+        num_tokens, hidden_dim, intermediate_dim = 12288, 2048, 512
+        num_experts, top_k = 16, 2
+        num_local_experts = num_experts // self.world_size
+        # Every expert gets the same number of rows from each rank.
+        ids = (
+            torch.arange(num_tokens * top_k, device=device).view(num_tokens, top_k)
+            + rank
+        ) % num_experts
+        torch.manual_seed(1000 + rank)
+        x = torch.randn(num_tokens, hidden_dim, device=device, dtype=torch.bfloat16)
+        scores = torch.rand(num_tokens, top_k, device=device)
+        torch.manual_seed(0)
+        w13 = torch.randn(
+            num_experts,
+            2 * intermediate_dim,
+            hidden_dim,
+            device=device,
+            dtype=torch.bfloat16,
+        ).mul_(hidden_dim**-0.5)
+        w2 = torch.randn(
+            num_experts,
+            hidden_dim,
+            intermediate_dim,
+            device=device,
+            dtype=torch.bfloat16,
+        ).mul_(intermediate_dim**-0.5)
+        local_experts = slice(rank * num_local_experts, (rank + 1) * num_local_experts)
+        policy = dist_moe.BlockScaledConfig(pipeline="mega")
+        weights = (
+            dist_moe.prepare_block_scaled_weight(
+                w13[local_experts].contiguous(),
+                policy,
+                inference=True,
+                fuse_swiglu=True,
+            ),
+            dist_moe.prepare_block_scaled_weight(
+                w2[local_experts].contiguous(), policy, inference=True
+            ),
+        )
+        get_kernel = chunked_mega_impl._get_chunked_kernel
+        lead_chunks, outputs = [], []
+
+        def record_kernel(*args, **kwargs):
+            kernel = get_kernel(*args, **kwargs)
+            lead_chunks.append(kernel.GLOBAL_LEAD_CHUNKS)
+            return kernel
+
+        for factor in (1.0, 2.0):
+            context = dist_moe.create_context(
+                group=dist.group.WORLD,
+                config=dist_moe.Config(
+                    max_num_local_input_tokens=num_tokens,
+                    hidden_dim=hidden_dim,
+                    intermediate_dim=intermediate_dim,
+                    top_k=top_k,
+                    num_experts=num_experts,
+                    max_moe_layers_per_activation_slot=1,
+                    device_scratch_capacity_factor=factor,
+                    num_activation_slots=0,
+                    inference=True,
+                    block_scaled=policy,
+                ),
+            )
+            with (
+                mock.patch.object(
+                    chunked_mega_impl, "_get_chunked_kernel", record_kernel
+                ),
+                mock.patch.object(
+                    chunked_mega_impl, "_stage_all_fc13", lambda **_: False
+                ),
+                torch.no_grad(),
+            ):
+                outputs.append(
+                    dist_moe.routed_experts(x, ids, scores, *weights, context)
+                )
+        self.assertGreater(lead_chunks[0], 0)
+        self.assertEqual(lead_chunks[-1], lead_chunks[0])
+        torch.testing.assert_close(outputs[1], outputs[0], rtol=0, atol=0)
+
+    @with_comms
+    def test_mxfp8_mega_stage_all_prefill_matches_wave_schedule_across_ranks(
+        self,
+    ) -> None:
+        """Across two ranks, staging every W13 tile first gives the wave schedule's exact output.
+
+        The policy is forced both ways: 12288 tokens per rank at top-2 on 8 local
+        experts (hidden 2048, intermediate 512) route prefill rows over interleaved
+        fused-SwiGLU W13, and each rank's W2 rows go back to both ranks. About 30%
+        of routes and all of token 0 are -1. Token 0's row must be exactly 0.
+        """
+        rank = dist.get_rank()
+        device = torch.device("cuda", rank)
+        num_tokens, hidden_dim, intermediate_dim = 12288, 2048, 512
+        num_experts, top_k = 16, 2
+        num_local_experts = num_experts // self.world_size
+        ids = (
+            torch.arange(num_tokens * top_k, device=device).view(num_tokens, top_k)
+            + rank
+        ) % num_experts
+        generator = torch.Generator(device=device).manual_seed(2000 + rank)
+        padded = torch.rand(ids.shape, device=device, generator=generator) < 0.3
+        padded[0] = True
+        torch.manual_seed(1000 + rank)
+        x = torch.randn(num_tokens, hidden_dim, device=device, dtype=torch.bfloat16)
+        scores = torch.rand(num_tokens, top_k, device=device).masked_fill(padded, 0.0)
+        ids = ids.masked_fill(padded, -1)
+        torch.manual_seed(0)
+        w13 = torch.randn(
+            num_experts,
+            2 * intermediate_dim,
+            hidden_dim,
+            device=device,
+            dtype=torch.bfloat16,
+        ).mul_(hidden_dim**-0.5)
+        w2 = torch.randn(
+            num_experts,
+            hidden_dim,
+            intermediate_dim,
+            device=device,
+            dtype=torch.bfloat16,
+        ).mul_(intermediate_dim**-0.5)
+        local_experts = slice(rank * num_local_experts, (rank + 1) * num_local_experts)
+        policy = dist_moe.BlockScaledConfig(pipeline="mega")
+        weights = (
+            dist_moe.prepare_block_scaled_weight(
+                w13[local_experts].contiguous(),
+                policy,
+                inference=True,
+                fuse_swiglu=True,
+            ),
+            dist_moe.prepare_block_scaled_weight(
+                w2[local_experts].contiguous(), policy, inference=True
+            ),
+        )
+        context = dist_moe.create_context(
+            group=dist.group.WORLD,
+            config=dist_moe.Config(
+                max_num_local_input_tokens=num_tokens,
+                hidden_dim=hidden_dim,
+                intermediate_dim=intermediate_dim,
+                top_k=top_k,
+                num_experts=num_experts,
+                max_moe_layers_per_activation_slot=1,
+                num_activation_slots=0,
+                inference=True,
+                block_scaled=policy,
+            ),
+        )
+        get_kernel = chunked_mega_impl._get_chunked_kernel
+        outputs, stage_all_kernels = [], []
+
+        def record_kernel(*args, **kwargs):
+            kernel = get_kernel(*args, **kwargs)
+            stage_all_kernels.append(kernel.STAGE_ALL_FC13)
+            return kernel
+
+        for forced in (False, True):
+            with (
+                mock.patch.object(
+                    chunked_mega_impl,
+                    "_stage_all_fc13",
+                    lambda forced=forced, **_: forced,
+                ),
+                mock.patch.object(
+                    chunked_mega_impl, "_get_chunked_kernel", record_kernel
+                ),
+                torch.no_grad(),
+            ):
+                outputs.append(
+                    dist_moe.routed_experts(x, ids, scores, *weights, context)
+                )
+            self.assertEqual(stage_all_kernels[-1], forced)
+        torch.testing.assert_close(outputs[1], outputs[0], rtol=0, atol=0)
+        self.assertEqual(torch.count_nonzero(outputs[1][0]).item(), 0)
 
     @with_comms
     def test_mxfp8_mega_forward_and_backward_exercise_peer_paths(self) -> None:
@@ -8218,6 +10068,309 @@ class DistMoeTwoRankTest(unittest.TestCase):
         )
         self.assertCountEqual(seen_wgrads, ["w2", "w13"])
         self.assertEqual(len(preprocess_calls), 4)
+
+    def _run_inference_pdl_graph_check(  # noqa: C901
+        self, block_scaled: dist_moe.BlockScaledConfig | None = None
+    ) -> None:
+        """PDL-launched inference replays bitwise equal to launches without PDL.
+
+        Two ranks capture the same four-layer CUDA graph with and without PDL,
+        with non-PDL fill, copy and elementwise nodes between layers. Both graphs
+        then replay 6 steps of new routing:
+            every step: about 30% inactive routes, and token 0 has only -1 routes
+            steps 0 and 3: rank 1 sends only -1 routes
+            step 5: every rank sends only -1 routes
+        Each replay must match the non-PDL replay exactly. A token with only -1
+        routes must come out as exactly 0.5 * x: each layer returns 0, and
+        (0 + x) * 0.5 is exact. The PDL capture must launch Triton kernels and
+        BF16 CuTe GEMMs with PDL, the plain one none. A kernel launched with PDL but
+        without its wait fails here. Eager calls usually do not expose it.
+        """
+        rank = dist.get_rank()
+        device = torch.device("cuda", rank)
+        num_experts, top_k, hidden_dim, intermediate_dim, num_tokens = (
+            8,
+            4,
+            1024,
+            512,
+            64,
+        )
+        num_local_experts = num_experts // self.world_size
+        config = dist_moe.Config(
+            max_num_local_input_tokens=num_tokens,
+            num_experts=num_experts,
+            hidden_dim=hidden_dim,
+            intermediate_dim=intermediate_dim,
+            top_k=top_k,
+            max_moe_layers_per_activation_slot=1,
+            device_scratch_capacity_factor=float(self.world_size),
+            inference=True,
+            block_scaled=block_scaled,
+        )
+        context = dist_moe.create_context(group=dist.group.WORLD, config=config)
+        generator = torch.Generator(device=device).manual_seed(11)
+        w13 = (
+            torch.randn(
+                num_local_experts,
+                2 * intermediate_dim,
+                hidden_dim,
+                device=device,
+                generator=generator,
+            )
+            .mul_(hidden_dim**-0.5)
+            .bfloat16()
+        )
+        w2 = (
+            torch.randn(
+                num_local_experts,
+                hidden_dim,
+                intermediate_dim,
+                device=device,
+                generator=generator,
+            )
+            .mul_(intermediate_dim**-0.5)
+            .bfloat16()
+        )
+        if block_scaled is not None:
+            # Fused SwiGLU needs Mega; staged takes plain W13.
+            w13 = dist_moe.prepare_block_scaled_weight(
+                w13,
+                block_scaled,
+                inference=True,
+                fuse_swiglu=block_scaled.pipeline == "mega",
+            )
+            w2 = dist_moe.prepare_block_scaled_weight(w2, block_scaled, inference=True)
+
+        pdl_enabled = pdl_impl.pdl_enabled
+        get_kernel = dist_grouped_gemm_impl._get_dist_kernel
+
+        def capture(pdl: bool):
+            x = torch.zeros(num_tokens, hidden_dim, device=device, dtype=torch.bfloat16)
+            ids = torch.full((num_tokens, top_k), -1, device=device, dtype=torch.int64)
+            scores = torch.zeros(num_tokens, top_k, device=device)
+            # Triton launches read pdl_enabled() through pdl_launch_kwargs().
+            # The CuTe GEMMs get use_pdl from _get_dist_kernel.
+            triton_pdl, gemm_pdl = [], []
+
+            def record_pdl_enabled():
+                triton_pdl.append(pdl_enabled())
+                return triton_pdl[-1]
+
+            def record_kernel(*args, **kwargs):
+                kernel = get_kernel(*args, **kwargs)
+                gemm_pdl.append(kernel.use_pdl)
+                return kernel
+
+            with (
+                # pdl_launches reads _PDL_DISABLED at call time.
+                mock.patch.object(pdl_impl, "_PDL_DISABLED", not pdl),
+                mock.patch.object(pdl_impl, "pdl_enabled", record_pdl_enabled),
+                mock.patch.object(
+                    dist_grouped_gemm_impl, "_get_dist_kernel", record_kernel
+                ),
+                torch.no_grad(),
+            ):
+                dist_moe.routed_experts(x, ids, scores, w13, w2, context)
+                torch.cuda.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    hidden = x
+                    for _ in range(4):
+                        scratch = torch.empty_like(hidden)
+                        scratch.fill_(1.0)
+                        hidden = dist_moe.routed_experts(
+                            hidden, ids, scores, w13, w2, context
+                        )
+                        hidden = (hidden.clone() + x) * 0.5
+                        scratch.zero_()
+            return graph, (x, ids, scores), hidden, triton_pdl, gemm_pdl
+
+        try:
+            pdl_graph, pdl_inputs, pdl_out, pdl_triton, pdl_gemm = capture(pdl=True)
+            plain_graph, plain_inputs, plain_out, plain_triton, plain_gemm = capture(
+                pdl=False
+            )
+            self.assertNotIn(True, plain_triton + plain_gemm)
+            self.assertIn(True, pdl_triton)
+            # Block-scaled CuTe kernels launch without PDL (TODO in
+            # _blockscaled.py) and don't use the BF16 GEMMs.
+            if block_scaled is None:
+                self.assertTrue(pdl_gemm)
+                self.assertTrue(all(pdl_gemm))
+            mismatched_steps = 0
+            for step in range(6):
+                generator.manual_seed(100 * step + rank)
+                x = torch.randn(
+                    num_tokens, hidden_dim, device=device, generator=generator
+                ).bfloat16()
+                ids = torch.rand(
+                    num_tokens, num_experts, device=device, generator=generator
+                ).argsort(dim=1)[:, :top_k]
+                scores = torch.rand(
+                    num_tokens, top_k, device=device, generator=generator
+                )
+                inactive = (
+                    torch.rand(num_tokens, top_k, device=device, generator=generator)
+                    < 0.3
+                )
+                inactive[0] = True
+                if (rank == 1 and step % 3 == 0) or step == 5:
+                    inactive.fill_(True)
+                ids = ids.masked_fill(inactive, -1)
+                scores = scores.masked_fill(inactive, 0.0)
+                for static in (pdl_inputs, plain_inputs):
+                    for target, value in zip(static, (x, ids, scores)):
+                        target.copy_(value)
+                plain_graph.replay()
+                pdl_graph.replay()
+                torch.cuda.synchronize()
+                dist.barrier()
+                # Both ranks replay every step before asserting, so a mismatch
+                # fails instead of leaving the peer waiting in its next replay.
+                padded_tokens = inactive.all(dim=1)
+                mismatched_steps += not (
+                    torch.equal(pdl_out, plain_out)
+                    and torch.equal(pdl_out[padded_tokens], x[padded_tokens] * 0.5)
+                )
+            self.assertEqual(mismatched_steps, 0)
+        finally:
+            context.close()
+
+    @unittest.skipIf(pdl_impl._PDL_DISABLED, "DIST_MOE_DISABLE_PDL=1 turns PDL off")
+    @with_comms
+    def test_bf16_inference_pdl_graph_matches_non_pdl(self) -> None:
+        """PDL-launched BF16 inference replays bitwise equal to launches without PDL."""
+        self._run_inference_pdl_graph_check()
+
+    @unittest.skipIf(pdl_impl._PDL_DISABLED, "DIST_MOE_DISABLE_PDL=1 turns PDL off")
+    @with_comms
+    def test_mxfp8_mega_inference_pdl_graph_matches_non_pdl(self) -> None:
+        """MXFP8 Mega inference (fused SwiGLU): PDL replay matches non-PDL bitwise."""
+        self._run_inference_pdl_graph_check(dist_moe.BlockScaledConfig(pipeline="mega"))
+
+    @unittest.skipIf(pdl_impl._PDL_DISABLED, "DIST_MOE_DISABLE_PDL=1 turns PDL off")
+    @with_comms
+    def test_mxfp8_staged_inference_pdl_graph_matches_non_pdl(self) -> None:
+        """MXFP8 staged inference (plain W13): PDL replay matches non-PDL bitwise."""
+        self._run_inference_pdl_graph_check(
+            dist_moe.BlockScaledConfig(pipeline="staged")
+        )
+
+    @unittest.skipIf(pdl_impl._PDL_DISABLED, "DIST_MOE_DISABLE_PDL=1 turns PDL off")
+    @with_comms
+    def test_nvfp4_staged_inference_pdl_graph_matches_non_pdl(self) -> None:
+        """NVFP4 staged inference (plain W13): PDL replay matches non-PDL bitwise."""
+        self._run_inference_pdl_graph_check(
+            dist_moe.BlockScaledConfig(
+                format=dist_moe.BlockScaledFormat.NVFP4, pipeline="staged"
+            )
+        )
+
+    @unittest.skipIf(pdl_impl._PDL_DISABLED, "DIST_MOE_DISABLE_PDL=1 turns PDL off")
+    @with_comms
+    def test_nvfp4_mega_inference_pdl_graph_matches_non_pdl(self) -> None:
+        """NVFP4 Mega inference (fused SwiGLU): PDL replay matches non-PDL bitwise."""
+        self._run_inference_pdl_graph_check(
+            dist_moe.BlockScaledConfig(
+                format=dist_moe.BlockScaledFormat.NVFP4, pipeline="mega"
+            )
+        )
+
+    @with_comms
+    def test_bf16_decode_routing_matches_general_routing(self) -> None:
+        """Chunked decode routing gives the general routing path's exact output.
+
+        BF16 inference on 384 experts (192 per rank, not a power of two) at 8192,
+        2048 and 8 route slots per rank, i.e. eight, two and one decode routing
+        CTAs per source rank. Largest first: each smaller call reuses pointer
+        tables that a larger call filled, and decode routing clears only the rows
+        the smaller call can fill. About 30% of routes are -1, and rank 1 sends
+        only -1 routes at 256 tokens. Each output must be bitwise equal to
+        the same call with decode routing disabled, and the decode path must have
+        run. No other test reaches these expert counts or more than 1024 slots.
+        """
+        rank = dist.get_rank()
+        device = torch.device("cuda", rank)
+        num_experts, top_k, hidden_dim, intermediate_dim = 384, 8, 256, 256
+        num_local_experts = num_experts // self.world_size
+        config = dist_moe.Config(
+            max_num_local_input_tokens=1024,
+            num_experts=num_experts,
+            hidden_dim=hidden_dim,
+            intermediate_dim=intermediate_dim,
+            top_k=top_k,
+            max_moe_layers_per_activation_slot=1,
+            device_scratch_capacity_factor=float(self.world_size),
+            inference=True,
+        )
+        context = dist_moe.create_context(group=dist.group.WORLD, config=config)
+        generator = torch.Generator(device=device).manual_seed(7)
+        w13 = (
+            torch.randn(
+                num_local_experts,
+                2 * intermediate_dim,
+                hidden_dim,
+                device=device,
+                generator=generator,
+            )
+            .mul_(hidden_dim**-0.5)
+            .bfloat16()
+        )
+        w2 = (
+            torch.randn(
+                num_local_experts,
+                hidden_dim,
+                intermediate_dim,
+                device=device,
+                generator=generator,
+            )
+            .mul_(intermediate_dim**-0.5)
+            .bfloat16()
+        )
+        decode_routing = mock.Mock(wraps=routing_metadata_impl._decode_dispatch_routing)
+        try:
+            for num_tokens in (1024, 256, 1):
+                generator.manual_seed(100 * num_tokens + rank)
+                x = torch.randn(
+                    num_tokens, hidden_dim, device=device, generator=generator
+                ).bfloat16()
+                ids = (
+                    torch.rand(
+                        num_tokens, num_experts, device=device, generator=generator
+                    )
+                    .topk(top_k, dim=1)
+                    .indices
+                )
+                scores = torch.rand(
+                    num_tokens, top_k, device=device, generator=generator
+                ).softmax(dim=-1)
+                padded = torch.rand(ids.shape, device=device, generator=generator) < 0.3
+                if rank == 1 and num_tokens == 256:
+                    padded.fill_(True)
+                ids = ids.masked_fill(padded, -1)
+                scores = scores.masked_fill(padded, 0.0)
+                with torch.inference_mode():
+                    decode_routing.reset_mock()
+                    with mock.patch.object(
+                        routing_metadata_impl,
+                        "_decode_dispatch_routing",
+                        decode_routing,
+                    ):
+                        decoded = dist_moe.routed_experts(
+                            x, ids, scores, w13, w2, context
+                        )
+                    self.assertEqual(decode_routing.call_count, 1)
+                    with mock.patch.object(
+                        routing_metadata_impl,
+                        "_can_use_decode_routing",
+                        return_value=False,
+                    ):
+                        general = dist_moe.routed_experts(
+                            x, ids, scores, w13, w2, context
+                        )
+                torch.testing.assert_close(decoded, general, rtol=0, atol=0)
+        finally:
+            context.close()
 
     @with_comms
     def test_nvfp4_inference_exercises_peer_paths(self) -> None:
