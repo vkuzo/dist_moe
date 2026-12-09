@@ -4,12 +4,13 @@
 
 This fork adds the humans& nvfp4 bwd + bf16 bwd ([link](https://humansand.ai/blog/nvfp4-rl#putting-it-all-together-final-recipe)) to dist-moe.
 
-Changes from original repo, at a high level:
+Changes in this fork relative to current upstream, at a high level:
+
 1. add a nvfp4 reference with real quants and real nvfp4 gemms, with bitwise matching actual dist-moe kernels in the fwd and tight tolerance for the bwd (this enables safe hill climbing)
 2. add q-dq in the right spots to hook up the pre-existing nvfp4 forward with the pre-existing bf16 bwd, and fix all planner, cuda graphs, etc wiring
 3. API updates to enable nvfp4 in a training context, and pass either bf16 or nvfp4 weights to nvfp4 training pipeline
 4. four-over-six support (https://github.com/mit-han-lab/fouroversix)
-5. comprehesive testing + benchmarks
+5. comprehensive testing + benchmarks
 6. torchtitan RL integration (not landed, and not in this repo) showed small RL runs working as expected
 
 At a high level the kernel changes here are:
@@ -46,6 +47,15 @@ This fork adds the following NVFP4 capabilities:
   `dist_blockscaled_grouped_gemm_fprop_swiglu_fwd_combine`, and Mega fused
   forward kernel `chunked_mega_blockscaled_grouped_gemm_fprop_swiglu_fwd`;
   dequantization and GEMM arithmetic are unchanged.
+- Added persistent on-disk caching for compiled CuTe launchables. Cache keys
+  cover the fixed tensor ABI and all compile-time policy fields, and the
+  source fingerprint includes the complete package kernel tree. Quantization,
+  normalization, BF16, MXFP8, and NVFP4 compile sites all use the same
+  persistent cache instead of upstream's process-local cache.
+- For regular and Four-over-Six interleaved Mega decode, launches estimated at
+  64--96 routed rows per local expert use one H2 quantization warp per row when
+  `F <= 1536`. Lower occupancy, larger estimates, wider rows, and the
+  regular-layout training path retain their existing producer policies.
 - Added comprehensive testing for staged and Mega pipelines, full-save and
   recompute, distributed execution, autograd, FakeTensor/`make_fx`, and CUDA
   graph capture/replay.
@@ -60,51 +70,69 @@ The following measurements use four NVIDIA B200 GPUs with expert parallelism
 of four, `D=2048`, `F=768`, 128 global experts, and top-k 8. `T` is the local
 token count on each rank. Values are maximum-rank CUDA-graph replay latency,
 reported as the median of five windows with 20 iterations per window. A
-positive delta means that NVFP4 is slower than BF16.
+positive delta means that NVFP4 is slower than BF16. The upstream baseline is
+revision `aebc6d1`; measurements were collected from fork revision `a57bfdf`.
+The BF16 column follows the upstream runtime path, while the NVFP4 training and
+policy changes are the fork paths described above.
 
 The training comparison measures one forward and backward using reusable
 prepared weights. NVFP4 uses the regular-layout Mega training pipeline, not
-the inference-only interleaved weight layout. Refreshing both NVFP4 weight
-operands from BF16 is outside the iteration and measured 0.4723 ms separately.
-The NVFP4 backward continues to use BF16 GEMMs.
+the inference-only interleaved weight layout. Refreshing the NVFP4 weight
+operands from BF16 is outside the iteration. The NVFP4 backward continues to
+use BF16 GEMMs.
 
 | Local `T` | BF16 forward + backward | NVFP4 Mega forward + BF16 backward | NVFP4 delta |
 | ---: | ---: | ---: | ---: |
-| 16 | 0.4570 ms | 0.5823 ms | +27.4% |
-| 32 | 0.4630 ms | 0.5849 ms | +26.3% |
-| 64 | 0.4698 ms | 0.5936 ms | +26.3% |
-| 128 | 0.4814 ms | 0.5995 ms | +24.5% |
-| 256 | 0.4973 ms | 0.5932 ms | +19.3% |
-| 512 | 0.5386 ms | 0.5997 ms | +11.3% |
-| 1,024 | 0.6427 ms | 0.7511 ms | +16.9% |
-| 2,048 | 0.9453 ms | 1.0899 ms | +15.3% |
-| 4,096 | 1.5052 ms | 1.7527 ms | +16.4% |
-| 8,192 | 2.6818 ms | 3.0879 ms | +15.1% |
-| 16,384 | 5.1419 ms | 5.7942 ms | +12.7% |
-| 32,768 | 10.1281 ms | 11.2704 ms | +11.3% |
+| 16 | 0.4381 ms | 0.5770 ms | +31.7% |
+| 32 | 0.4418 ms | 0.5796 ms | +31.2% |
+| 64 | 0.4495 ms | 0.5892 ms | +31.1% |
+| 128 | 0.4566 ms | 0.5939 ms | +30.1% |
+| 256 | 0.4793 ms | 0.5933 ms | +23.8% |
+| 512 | 0.5213 ms | 0.5975 ms | +14.6% |
+| 1,024 | 0.6243 ms | 0.7516 ms | +20.4% |
+| 2,048 | 0.9218 ms | 1.0845 ms | +17.6% |
+| 4,096 | 1.4966 ms | 1.7391 ms | +16.2% |
+| 8,192 | 2.6719 ms | 3.0593 ms | +14.5% |
+| 16,384 | 5.1195 ms | 5.7424 ms | +12.2% |
+| 32,768 | 10.1220 ms | 11.1511 ms | +10.2% |
 
 The rollout comparison measures forward only. NVFP4 weight conversion is
 excluded: W13 uses the inference-only fused-SwiGLU interleaved layout, W2 is
-also prepared ahead of time, and both prepared operands are reused.
+also prepared ahead of time, and both prepared operands are reused. These
+measurements use standard NVFP4 scaling (`use_four_over_six=False`).
 
 | Local `T` | BF16 forward | NVFP4 interleaved Mega forward | NVFP4 delta |
 | ---: | ---: | ---: | ---: |
-| 16 | 0.1240 ms | 0.0898 ms | -27.6% |
-| 32 | 0.1271 ms | 0.0919 ms | -27.7% |
-| 64 | 0.1277 ms | 0.0988 ms | -22.6% |
-| 128 | 0.1302 ms | 0.1020 ms | -21.7% |
-| 256 | 0.1476 ms | 0.1105 ms | -25.1% |
-| 512 | 0.1725 ms | 0.1328 ms | -23.0% |
-| 1,024 | 0.2069 ms | 0.1846 ms | -10.8% |
-| 2,048 | 0.3261 ms | 0.2817 ms | -13.6% |
-| 4,096 | 0.5226 ms | 0.4701 ms | -10.0% |
-| 8,192 | 0.9036 ms | 0.8483 ms | -6.1% |
-| 16,384 | 1.7119 ms | 1.6080 ms | -6.1% |
-| 32,768 | 3.3591 ms | 3.5274 ms | +5.0% |
+| 16 | 0.0872 ms | 0.0716 ms | -17.9% |
+| 32 | 0.0897 ms | 0.0708 ms | -21.1% |
+| 64 | 0.0926 ms | 0.0705 ms | -23.8% |
+| 128 | 0.0946 ms | 0.0704 ms | -25.6% |
+| 256 | 0.1091 ms | 0.0847 ms | -22.4% |
+| 512 | 0.1283 ms | 0.1156 ms | -9.9% |
+| 1,024 | 0.1749 ms | 0.1700 ms | -2.8% |
+| 2,048 | 0.2889 ms | 0.2770 ms | -4.1% |
+| 4,096 | 0.5032 ms | 0.4753 ms | -5.5% |
+| 8,192 | 0.8843 ms | 0.8612 ms | -2.6% |
+| 16,384 | 1.7157 ms | 1.6424 ms | -4.3% |
+| 32,768 | 3.3455 ms | 3.6088 ms | +7.9% |
 
-The rollout measurements are unchanged because H2 Q-DQ is only materialized
-for the BF16 backward. The material performance change described below is in
-recompute training; inference and full-save numerics are unchanged.
+The `T=256` point estimates 64 routed rows per local expert and therefore
+selects the fork's one-warp-per-H2-row producer. The other tabulated token
+counts lie outside its 64--96-row selection band. Forward-only execution does
+not materialize the H2 Q-DQ operand used by the BF16 backward.
+
+The optional Four-over-Six recipe changes activation and weight candidate
+selection without adding a kernel launch. The following balanced-decode sweep
+isolates its runtime cost against standard NVFP4. It uses the same four-GPU
+shape and timing protocol as above; eager and CUDA-graph outputs were bitwise
+equal within each mode.
+
+| Local `T` | Estimated rows / local expert | Standard NVFP4 | Four-over-Six | Four-over-Six delta |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 32 | 0.0702 ms | 0.0725 ms | +3.3% |
+| 256 | 64 | 0.0846 ms | 0.0910 ms | +7.5% |
+| 384 | 96 | 0.0987 ms | 0.1031 ms | +4.5% |
+| 512 | 128 | 0.1156 ms | 0.1201 ms | +4.0% |
 
 ## Four-GPU T=4,096 Mega Training Breakdown
 
@@ -112,47 +140,47 @@ This full-save breakdown uses four NVIDIA B200 GPUs, expert parallelism of
 four, local `T=4096`, `D=2048`, `F=768`, 128 global experts, top-k 8, CUDA
 graphs, regular-layout prepared weights, and standard NVFP4 scaling
 (`use_four_over_six=False`). The recorded prepared-weight direct measurements
-are 1.5052 ms for BF16 forward + backward and 1.7527 ms for NVFP4 Mega
-forward plus BF16 backward, a 247.5 us or 16.4% NVFP4 regression.
+are 1.4966 ms for BF16 forward + backward and 1.7391 ms for NVFP4 Mega
+forward plus BF16 backward, a 242.5 us or 16.2% NVFP4 regression.
 
-The phase measurements below are averages from ten profiled CUDA-graph
-replays on rank zero. BF16-to-NVFP4 weight preparation is excluded; weight
+The phase measurements below are from one representative profiled CUDA-graph
+replay on rank zero; a separate ten-replay profile confirmed the kernel names
+and launch counts. BF16-to-NVFP4 weight preparation is excluded; weight
 dequantization required by the BF16 backward GEMMs remains included. Every
-CUDA kernel is assigned to one phase and totals use the unrounded
-measurements. These summed kernel times differ slightly from maximum-rank
-end-to-end medians because they exclude GPU gaps and use one rank rather than
-the maximum across ranks.
+CUDA kernel is assigned to one phase. These summed kernel times differ from
+maximum-rank end-to-end medians because they exclude GPU gaps and use one rank
+rather than the maximum across ranks.
 
 ### Forward, excluding weight preparation
 
 | Step | BF16 | NVFP4 Mega |
 | --- | ---: | ---: |
-| Input publication / NVFP4 quant | 6.6 us | 9.7 us |
-| Routing, planning, and kernel preparation | 40.0 us | 40.2 us |
-| BF16 W13 stage | 278.9 us | - |
-| Persistent Mega forward | - | 534.5 us |
-| BF16 W2 stage + combine | 162.1 us | - |
-| Dequant/save gathered X | - | 59.0 us |
-| Postprocess | 46.5 us | 53.8 us |
-| **Total** | **534.0 us** | **697.1 us** |
+| Input publication / NVFP4 quant | 6.5 us | 8.3 us |
+| Routing, planning, and kernel preparation | 38.0 us | 39.9 us |
+| BF16 W13 stage | 282.6 us | - |
+| Persistent Mega forward | - | 543.2 us |
+| BF16 W2 stage + combine | 160.1 us | - |
+| Dequant/save gathered X | - | 60.6 us |
+| Postprocess | 46.7 us | 49.3 us |
+| **Total** | **533.9 us** | **701.2 us** |
 
 The persistent Mega forward is one kernel that performs peer gather, W13,
-SwiGLU quantization, W2, and peer scatter. NVFP4 Mega forward is 163.1 us
+SwiGLU quantization, W2, and peer scatter. NVFP4 Mega forward is 167.4 us
 slower in summed rank-zero kernel time.
 
 ### Backward, excluding weight preparation
 
 | Step | BF16 | NVFP4 Mega |
 | --- | ---: | ---: |
-| Planning/recompute scaffolding | 25.8 us | 29.6 us |
-| Reconstruct H2 | 50.7 us | 59.2 us |
-| Gradient routing/scaling | 53.2 us | 57.2 us |
-| Weight dequant for BF16 GEMMs | - | 65.6 us |
-| All DGRAD/WGRAD kernels + output clears | 789.6 us | 798.9 us |
-| Score gradient | 34.1 us | 34.0 us |
-| **Total** | **953.4 us** | **1044.4 us** |
+| Planning/recompute scaffolding | 25.5 us | 34.1 us |
+| Reconstruct H2 | 50.6 us | 50.6 us |
+| Gradient routing/scaling | 51.5 us | 58.1 us |
+| Weight dequant for BF16 GEMMs | - | 67.9 us |
+| All DGRAD/WGRAD kernels + output clears | 793.1 us | 793.5 us |
+| Score gradient | 29.9 us | 29.2 us |
+| **Total** | **950.5 us** | **1033.4 us** |
 
-Current NVFP4 backward is 91.0 us, or 9.5%, slower in summed rank-zero
+Current NVFP4 backward is 82.9 us, or 8.7%, slower in summed rank-zero
 kernel time. There is no standalone H2 dequantization launch. In recompute,
 the SwiGLU/W2 producer writes packed H2 for the unchanged NVFP4 W2 GEMM and
 decodes the same register-resident qdata and E4M3 scale into BF16 H2 for
