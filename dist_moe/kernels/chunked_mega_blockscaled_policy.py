@@ -26,6 +26,9 @@ _A8W4_WIDE_GATHER_MIN_ROUTED_ROWS_PER_GROUP = 8192
 _DEEP_FC2_ONE_TILE_MIN_ROUTED_ROWS = 16384
 _DEEP_FC2_MULTI_TILE_MIN_ROUTED_ROWS_PER_GROUP = 16384
 _A8W4_DEEP_FC2_MULTI_TILE_MIN_ROUTED_ROWS_PER_GROUP = 8192
+_NVFP4_ONE_WARP_H2_MIN_ROUTED_ROWS_PER_GROUP = 64
+_NVFP4_ONE_WARP_H2_MAX_ROUTED_ROWS_PER_GROUP = 96
+_NVFP4_ONE_WARP_H2_VALUES_PER_LANE = 3 * 16
 
 
 def _use_nvfp4_high_throughput_topology(
@@ -70,6 +73,47 @@ def _use_nvfp4_wide_row_quant(
         and (routed_chunks_per_group is None or routed_chunks_per_group <= 16)
         and (hidden_dim, intermediate_dim) == (4096, 4096)
     )
+
+
+def _nvfp4_row_quant_warps_per_group(
+    *,
+    format: BlockScaledFormatSpec,
+    high_throughput: bool,
+    wide_row_quant: bool,
+    routed_prefill: bool,
+    routed_rows_per_group: float | None,
+    interleaved_fc13: bool,
+    intermediate_dim: int,
+) -> int:
+    """Select an independently tuned NVFP4 H2 row-producer group width.
+
+    Args:
+        format: Activation block-scaled format.
+        high_throughput: Whether the launch uses the prefill producer topology.
+        wide_row_quant: Whether the square-shape wide-row topology is active.
+        routed_prefill: Whether routed capacity selects prefill scheduling.
+        routed_rows_per_group: Estimated rows routed to each local expert.
+        interleaved_fc13: Whether W13 uses the inference-only interleaved layout.
+        intermediate_dim: SwiGLU output width.
+
+    Returns:
+        Warps per H2 row producer, or zero to reuse the dispatch group width.
+    """
+    if format is not NVFP4:
+        return 0
+    if wide_row_quant and routed_prefill:
+        return 2
+    if (
+        high_throughput
+        and interleaved_fc13
+        and routed_rows_per_group is not None
+        and _NVFP4_ONE_WARP_H2_MIN_ROUTED_ROWS_PER_GROUP
+        <= routed_rows_per_group
+        <= _NVFP4_ONE_WARP_H2_MAX_ROUTED_ROWS_PER_GROUP
+        and intermediate_dim <= 32 * _NVFP4_ONE_WARP_H2_VALUES_PER_LANE
+    ):
+        return 1
+    return 0
 
 
 def _use_vector_dispatch_scale_copy(
