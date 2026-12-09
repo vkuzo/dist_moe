@@ -1,19 +1,20 @@
 # Matched activation benchmark
 
-`benchmarks/swiglu.py` compares the activations supported by BF16, NVFP4
-Staged, and NVFP4 Mega with the same local token count, global expert count,
-widths, routing, scores, gradient dtype, and memory policy. BF16 covers plain,
-clamped, and SiTU-GLU; NVFP4 covers plain and clamped SwiGLU because SiTU-GLU
-is BF16-only. Run each group size on a real NVLink-connected allocation;
-FakePG validates metadata but does not measure communication or predict
-throughput.
+`benchmarks/swiglu.py` compares the activations supported by BF16, MXFP8, and
+NVFP4 Staged and Mega execution with the same local token count, global expert
+count, widths, routing, scores, gradient dtype, and memory policy. BF16 and
+MXFP8 cover plain, clamped, and SiTU-GLU; NVFP4 covers plain and clamped
+SwiGLU. Run each group size on a real NVLink-connected allocation; FakePG
+validates metadata but does not measure communication or predict throughput.
 
 ```bash
 for ranks in 1 2 4; do
-  python -m torch.distributed.run --standalone --nproc-per-node="$ranks" \
-    benchmarks/swiglu.py --mode graph --pipeline bf16 --activation all \
-    --output "results/bf16-${ranks}.json" \
-    --trace-dir "results/traces-bf16-${ranks}"
+  for pipeline in bf16 staged mega; do
+    python -m torch.distributed.run --standalone --nproc-per-node="$ranks" \
+      benchmarks/swiglu.py --mode graph --pipeline "$pipeline" \
+      --output "results/${pipeline}-${ranks}.json" \
+      --trace-dir "results/traces-${pipeline}-${ranks}"
+  done
 
   for pipeline in nvfp4-staged nvfp4-mega; do
     for activation in swiglu swiglu_clamped; do
@@ -29,8 +30,9 @@ done
 
 Defaults are 128 tokens per rank, hidden width 3584, intermediate width 3072,
 eight global experts, and top-k two. Without `--activation`, BF16 measures all
-three supported activations while NVFP4 measures plain SwiGLU. Run NVFP4
-activations in separate processes so each context has an isolated lifecycle.
+three supported activations, MXFP8 staged and Mega measure all three, and NVFP4
+measures plain SwiGLU. Run NVFP4 activations in separate processes so each
+context has an isolated lifecycle.
 Pass `--use-four-over-six` on an NVFP4 command to benchmark adaptive 4/6
 quantization against the default NVFP4 scale rule.
 Pass `--prepared-weights` to prepare regular-layout W13 and W2 operands before
@@ -43,7 +45,12 @@ forward, DGRAD, WGRAD, planner rewind, and dynamic weight preparation. It
 excludes optimizer, FSDP, and model/framework overhead. For lifecycle details,
 see
 [BF16 execution](bf16_execution.md) and
-[NVFP4 execution](nvfp4_execution.md).
+[NVFP4 execution](nvfp4_execution.md). MXFP8 defaults to `fast_math=False`;
+`--fast-math` explicitly selects the approximate independent sigmoid for
+staged or Mega comparisons. Use the same flag for all three activations and
+both source revisions. SiTU-GLU tanhs remain precise, and a gate bound of four
+shares the tanh under either flag. For fused-pipeline contracts, see
+[MXFP8 execution](mxfp8_execution.md).
 
 With `--prepared-weights`, the training call excludes weight preparation but
 retains the weight dequantization required by the BF16 backward. Gradients

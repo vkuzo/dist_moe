@@ -21,6 +21,7 @@ from ._buffers import (
     SymmetricMemoryBuffer,
 )
 from .kernels.config import num_sms_per_device
+from .kernels.pdl import pdl_launch_kwargs
 from .kernels.triton.dist_dispatch_routing_kernel import (
     _triton_clear_decode_routing_state,
     _triton_decode_dispatch_routing,
@@ -30,14 +31,44 @@ from .kernels.triton.dist_dispatch_routing_kernel import (
     _triton_dist_gather_metadata as _gather_routing_metadata_kernel,
 )
 
-# Fused decode routing loads every token/route slot in one CTA. Cap the CTA at
-# 16 warps so the 1024-slot tier uses two slots per thread; larger tiers spill
-# heavily and remain on the general routing pipeline.
-_DECODE_ROUTING_MAX_SLOTS = 1024
 _DECODE_ROUTING_MAX_WARPS = 16
-_DECODE_ROUTING_MAX_EXPERTS = 256
+# Route slots (token, top-k pairs) per fused decode-routing CTA, one or more
+# CTAs per source rank: each thread holds two slots. Larger per-CTA tiers spill
+# registers heavily.
+_DECODE_ROUTING_SLOTS_PER_CTA = _DECODE_ROUTING_MAX_WARPS * 32 * 2
+# Fused decode routing counts every rank's routes on each rank, so its cost grows
+# with world_size x T x top_k. General routing's split kernel works on a
+# [local experts, 32 tokens, top_k] tile per step, so its cost grows with the local
+# expert count. Fused wins while each rank counts at most this many routes per
+# local expert: 2048 picked the faster path in 12 of 15 timed (EP, T) groups at
+# EP 1-16. At EP 16 and 256 tokens per GPU, on the bound, fused is 1-11% faster.
+# TODO: general routing's split kernel is about 10x slower at 256 local experts
+# than at 128. Fixing it would let this bound drop, so more large calls take
+# general routing. It waits because it is a kernel change of its own.
+_DECODE_ROUTING_MAX_ROUTES_PER_LOCAL_EXPERT = 2048
+# The most experts fused decode routing accepts. The largest count timed is 896.
+# The kernel compiles without register spills up to 4096 experts.
+# TODO: time more than 1024 experts before raising this. Fused routing's per-CTA
+# work grows with the expert count, and general routing's cost follows local
+# experts, so _DECODE_ROUTING_MAX_ROUTES_PER_LOCAL_EXPERT is unmeasured there.
+_DECODE_ROUTING_MAX_EXPERTS = 1024
 _DECODE_ROUTING_CLEAR_BLOCK_SIZE = 256
 _DECODE_COUNTER_WORKSPACE_COUNT = 2
+# Decode-sized routing calls: up to this many route slots (tokens x top-k) per rank,
+# which is 512 tokens per GPU at top-8, the largest decode size timed. It also gates
+# the routing kernel's expert-ID load order (`LOAD_EXPERT_IDS_FIRST`).
+_DECODE_SIZED_MAX_ROUTE_SLOTS = 4096
+# Fused decode routing does one atomic add per route on one int32 counter per expert.
+# Packed, 256 counters fill 1 KiB. With 256 experts at EP 4, top-8 and 4096 tokens per
+# GPU (131,072 adds), the kernel ran 20 or 35 us, set by where that 1 KiB landed. One
+# counter per 128-byte line (a stride of 32 int32) runs it in 10 us at any address. At
+# decode the spread costs ~1 us, because the kernel reads every counter back. So
+# decode-sized calls keep them packed (512 tokens per GPU at top-8, 256 at top-16).
+# TODO: timed at EP 4, and at EP 8 for 128-1024 tokens (spread at 1024: -7%). EP 8
+# at 512 tokens and EP 16 at 256 tokens do 32,768 adds per rank, the count where
+# EP 4 gained from spreading, but stay packed. Key on world_size * num_tokens * topk
+# once those two sizes are timed.
+_DECODE_COUNTER_SPREAD_STRIDE = 32
 # The 128-thread, 32-register compactor can keep 16 CTAs resident per SM.
 _COMPACT_CTAS_PER_SM = 16
 _DISPATCH_VECTOR_ALIGNMENT_BYTES = 16
@@ -89,6 +120,7 @@ class PreparedDecodeRouting:
     dispatch_buffer: object
     combine_buffer: object
     expert_counters: torch.Tensor
+    counter_stride: int
     completed_ctas: torch.Tensor
     local_rank: int
     world_size: int
@@ -133,6 +165,20 @@ def to_tl_dtype(dtype: torch.dtype) -> tl.dtype:
             raise NotImplementedError(f"No support for {dtype=}!")
 
 
+def _max_received_rows(
+    *, world_size: int, num_tokens: int, topk: int, num_local_experts: int
+) -> int:
+    """Return the most routed rows one rank can receive in a call.
+
+    Every rank sends ``num_tokens`` tokens (routing traps otherwise), and a token
+    picks each expert at most once, so it sends at most
+    ``min(topk, num_local_experts)`` rows to one rank.
+
+    Example: 4 ranks, 128 tokens, top-8, 64 local experts -> 4 * 128 * 8 = 4096.
+    """
+    return world_size * num_tokens * min(topk, num_local_experts)
+
+
 def _routing_ptrs_size(
     *,
     world_size: int,
@@ -153,10 +199,15 @@ def _routing_ptrs_size(
     Returns:
         Required routing-pointer capacity.
     """
+    max_unpadded = _max_received_rows(
+        world_size=world_size,
+        num_tokens=num_tokens,
+        topk=topk,
+        num_local_experts=num_local_experts,
+    )
     if m_multiple_of <= 0:
-        return world_size * num_local_experts * num_tokens
+        return max_unpadded
 
-    max_unpadded = world_size * num_tokens * min(topk, num_local_experts)
     max_padded = max_unpadded + num_local_experts * (m_multiple_of - 1)
     return ((max_padded + m_multiple_of - 1) // m_multiple_of) * m_multiple_of
 
@@ -171,7 +222,10 @@ def _routing_ptrs_capacity(
     max_num_recv_tokens: int | None,
     pointer_capacity_multiple_of: int = 1,
 ) -> int:
-    """Return pointer storage covering topology and an optional row ceiling.
+    """Return pointer storage bounded by topology and an optional row ceiling.
+
+    The pointer tables are saved for backward, so they are sized to the
+    smaller of the topology worst case and ``max_num_recv_tokens``.
 
     Args:
         world_size: Expert-parallel group size.
@@ -179,7 +233,8 @@ def _routing_ptrs_capacity(
         topk: Routes per token.
         num_local_experts: Experts owned by this rank.
         m_multiple_of: Per-expert row padding multiple.
-        max_num_recv_tokens: Optional configured receive-row ceiling.
+        max_num_recv_tokens: Optional configured receive-row ceiling. Routing
+            traps on device when padded receive rows exceed it.
         pointer_capacity_multiple_of: Physical allocation row alignment. It
             does not change the logical overflow guard.
 
@@ -195,7 +250,9 @@ def _routing_ptrs_capacity(
     )
     if pointer_capacity_multiple_of <= 0:
         raise ValueError("pointer_capacity_multiple_of must be positive")
-    capacity = max(required, max_num_recv_tokens or 0)
+    capacity = (
+        required if max_num_recv_tokens is None else min(required, max_num_recv_tokens)
+    )
     return (
         (capacity + pointer_capacity_multiple_of - 1)
         // pointer_capacity_multiple_of
@@ -286,18 +343,25 @@ def _can_use_decode_routing(
     Returns:
         Whether direct decode routing supports the request.
     """
-    num_local_experts = num_experts // world_size
     return (
         use_low_latency
         and expert_id_offset is None
         and not generate_bwd_gather_ptrs
-        and num_tokens * topk <= _DECODE_ROUTING_MAX_SLOTS
+        and world_size * num_tokens * topk
+        <= _DECODE_ROUTING_MAX_ROUTES_PER_LOCAL_EXPERT * (num_experts // world_size)
         and num_experts <= _DECODE_ROUTING_MAX_EXPERTS
+        # General routing's tl.arange(0, world_size) needs a power-of-two EP too.
         and _is_power_of_two(world_size)
-        and _is_power_of_two(num_experts)
-        and _is_power_of_two(num_local_experts)
-        and world_size <= num_sms_per_device()
+        # The cooperative launch needs every CTA resident at once. Its grid can fill
+        # the GPU, so it may wait for kernels on other streams to free SMs.
+        and world_size * _decode_routing_num_chunks(num_tokens * topk)
+        <= num_sms_per_device()
     )
+
+
+def _decode_routing_num_chunks(num_slots: int) -> int:
+    """Return the CTAs per source rank of a decode routing launch."""
+    return max(1, triton.cdiv(num_slots, _DECODE_ROUTING_SLOTS_PER_CTA))
 
 
 def low_latency_decode_routing_capacity(
@@ -360,7 +424,8 @@ def _decode_dispatch_routing(
     scatter_stride_bytes: int,
     m_multiple_of: int,
     max_num_recv_tokens: int | None,
-    pointer_capacity_multiple_of: int = 1,
+    pointer_capacity_multiple_of: int,
+    counter_workspaces: tuple[torch.Tensor, ...],
 ) -> DistDispatchRoutingOutput:
     """Allocate, clear, and execute one direct decode routing launch.
 
@@ -379,6 +444,7 @@ def _decode_dispatch_routing(
         m_multiple_of: Per-expert row padding multiple.
         max_num_recv_tokens: Optional configured receive-row ceiling.
         pointer_capacity_multiple_of: Physical pointer-storage row alignment.
+        counter_workspaces: Grouped-GEMM counter tensors to zero in the clear launch.
 
     Returns:
         Routing counts and gather/scatter pointer tables.
@@ -399,8 +465,22 @@ def _decode_dispatch_routing(
         max_num_recv_tokens=max_num_recv_tokens,
         pointer_capacity_multiple_of=pointer_capacity_multiple_of,
     )
-    _clear_prepared_decode_routing(prepared)
+    _clear_prepared_decode_routing(prepared, counter_workspaces=counter_workspaces)
     return launch_prepared_decode_routing(prepared)
+
+
+def _decode_counter_stride(num_tokens: int, topk: int) -> int:
+    """Return the int32 elements between two experts' decode-routing counters.
+
+    Example::
+
+        _decode_counter_stride(num_tokens=512, topk=8)    # -> 1: 4096 slots, packed
+        _decode_counter_stride(num_tokens=1024, topk=8)   # -> 32: 8192 slots, spread
+        _decode_counter_stride(num_tokens=512, topk=16)   # -> 32: 8192 slots, spread
+    """
+    if num_tokens * topk <= _DECODE_SIZED_MAX_ROUTE_SLOTS:
+        return 1
+    return _DECODE_COUNTER_SPREAD_STRIDE
 
 
 def _allocate_prepared_decode_routing(
@@ -451,7 +531,10 @@ def _allocate_prepared_decode_routing(
         max_num_recv_tokens=max_num_recv_tokens,
         pointer_capacity_multiple_of=pointer_capacity_multiple_of,
     )
-    expert_counters = torch.empty((num_experts,), dtype=torch.int32, device=device)
+    counter_stride = _decode_counter_stride(num_tokens, topk)
+    expert_counters = torch.empty(
+        (num_experts * counter_stride,), dtype=torch.int32, device=device
+    )
     completed_ctas = torch.empty((1,), dtype=torch.int32, device=device)
     num_tokens_per_local_experts = torch.empty(
         (num_local_experts,), dtype=torch.int32, device=device
@@ -473,6 +556,7 @@ def _allocate_prepared_decode_routing(
         dispatch_buffer=dispatch_buffer,
         combine_buffer=combine_buffer,
         expert_counters=expert_counters,
+        counter_stride=counter_stride,
         completed_ctas=completed_ctas,
         local_rank=local_rank,
         world_size=world_size,
@@ -539,9 +623,24 @@ def _clear_prepared_decode_routing(
     workspace_1_size = (
         counter_workspaces[1].numel() if len(counter_workspaces) > 1 else 0
     )
-    ptrs_size = prepared.output.fwd_gather_ptrs.numel()
+    # Clear only the rows this call can fill, and never past the tables: routing
+    # writes at most this many (padding included), and every GEMM reads rows
+    # inside its expert's padded range.
+    ptrs_size = min(
+        _routing_ptrs_size(
+            world_size=prepared.world_size,
+            num_tokens=prepared.num_tokens,
+            topk=prepared.topk,
+            num_local_experts=prepared.num_local_experts,
+            m_multiple_of=prepared.m_multiple_of,
+        ),
+        prepared.output.fwd_gather_ptrs.numel(),
+        prepared.output.scatter_ptrs.numel(),
+    )
     clear_size = max(
         ptrs_size,
+        # A receive ceiling can make the tables shorter than the ID copy.
+        prepared.num_tokens * prepared.topk if copy_expert_ids else 0,
         prepared.num_experts,
         prepared.num_local_experts,
         prepared.world_size,
@@ -578,6 +677,8 @@ def _clear_prepared_decode_routing(
         counter_workspace_1_size=workspace_1_size,
         COPY_EXPERT_IDS=copy_expert_ids,
         BLOCK_SIZE=_DECODE_ROUTING_CLEAR_BLOCK_SIZE,
+        COUNTER_STRIDE=prepared.counter_stride,
+        **pdl_launch_kwargs(),
     )
 
 
@@ -592,8 +693,10 @@ def launch_prepared_decode_routing(
     Returns:
         Routing counts and gather/scatter pointer tables.
     """
-    block_slots = triton.next_power_of_2(prepared.num_tokens * prepared.topk)
-    _triton_decode_dispatch_routing[(prepared.world_size,)](
+    num_slots = prepared.num_tokens * prepared.topk
+    num_chunks = _decode_routing_num_chunks(num_slots)
+    block_slots = min(triton.next_power_of_2(num_slots), _DECODE_ROUTING_SLOTS_PER_CTA)
+    _triton_decode_dispatch_routing[(prepared.world_size * num_chunks,)](
         routing_buffer_ptrs=prepared.routing_buffer.buffer_ptrs_tensor,
         gather_buffer_ptrs=prepared.dispatch_buffer.buffer_ptrs_tensor,
         scatter_buffer_ptrs=prepared.combine_buffer.buffer_ptrs_tensor,
@@ -621,8 +724,18 @@ def launch_prepared_decode_routing(
         BLOCK_EXPERTS=triton.next_power_of_2(prepared.num_experts),
         BLOCK_LOCAL_EXPERTS=triton.next_power_of_2(prepared.num_local_experts),
         BLOCK_WORLD_SIZE=triton.next_power_of_2(prepared.world_size),
+        num_chunks=num_chunks,
+        COUNTER_STRIDE=prepared.counter_stride,
+        # Loading the source rank's expert IDs before the token-count check makes
+        # decode 1-3% faster. It also slows the BF16 dispatch GEMM after this kernel, up
+        # to 2% of the layer at 2048-4096 tokens per GPU. So only decode-sized calls
+        # load them first.
+        # TODO: timed at EP 4 only. Re-time this order at EP 8/16, where each rank
+        # receives more peer rows per call.
+        LOAD_EXPERT_IDS_FIRST=num_slots <= _DECODE_SIZED_MAX_ROUTE_SLOTS,
         num_warps=max(1, min(block_slots // 32, _DECODE_ROUTING_MAX_WARPS)),
         launch_cooperative_grid=True,
+        **pdl_launch_kwargs(),
     )
     return prepared.output
 
@@ -730,6 +843,7 @@ def dist_dispatch_routing(
     generate_bwd_gather_ptrs: bool = True,
     use_low_latency: bool = False,
     pointer_capacity_multiple_of: int = 1,
+    counter_workspaces: tuple[torch.Tensor, ...] = (),
 ) -> DistDispatchRoutingOutput:
     """Compute routing indices for distributed grouped GEMM with expert parallelism.
 
@@ -799,6 +913,9 @@ def dist_dispatch_routing(
         pointer_capacity_multiple_of: Physical pointer-storage row alignment
               for a capacity-shaped consumer. The configured receive-row
               overflow guard is unchanged.
+        counter_workspaces: int32 grouped-GEMM counter tensors this call zeroes
+              (at most two on the decode path), so the GEMM launches skip their
+              memsets.
 
     Returns:
         DistDispatchRoutingOutput containing:
@@ -881,7 +998,12 @@ def dist_dispatch_routing(
             m_multiple_of=m_multiple_of_constexpr,
             max_num_recv_tokens=max_num_recv_tokens,
             pointer_capacity_multiple_of=pointer_capacity_multiple_of,
+            counter_workspaces=counter_workspaces,
         )
+    # The general path does not clear them in a launch of its own. Zero them here
+    # so the GEMM launches can still skip their memsets.
+    for workspace in counter_workspaces:
+        workspace.zero_()
 
     # Plan the split grid before the gather launch so the gather CTAs can also
     # initialize the counters consumed by the split kernel.

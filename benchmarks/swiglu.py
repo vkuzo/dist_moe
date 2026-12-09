@@ -30,7 +30,8 @@ ACTIVATIONS = ("swiglu", "swiglu_clamped", "situ_glu")
 NVFP4_STAGED = "nvfp4-staged"
 NVFP4_MEGA = "nvfp4-mega"
 NVFP4_PIPELINES = (NVFP4_STAGED, NVFP4_MEGA)
-PIPELINES = ("bf16", *NVFP4_PIPELINES)
+MXFP8_PIPELINES = ("staged", "mega")
+PIPELINES = ("bf16", *MXFP8_PIPELINES, *NVFP4_PIPELINES)
 GRADIENT_INPUTS = ((0, "x_TD"), (2, "scores_TK"), (3, "w13_EFD"), (4, "w2_EDF"))
 
 
@@ -53,6 +54,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--pipeline", choices=PIPELINES, default="bf16")
     parser.add_argument("--use-four-over-six", action="store_true")
     parser.add_argument("--prepared-weights", action="store_true")
+    parser.add_argument("--fast-math", action="store_true")
     parser.add_argument("--mode", choices=("eager", "graph"), default="graph")
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--windows", type=int, default=5)
@@ -62,6 +64,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output", type=Path)
     parser.add_argument("--trace-dir", type=Path)
     parser.add_argument("--source-label", default="current")
+    parser.add_argument("--source-revision", default="unspecified")
     args = parser.parse_args(argv)
     if args.activation is None:
         args.activation = "swiglu" if args.pipeline in NVFP4_PIPELINES else "all"
@@ -92,6 +95,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error("--prepared-weights requires an NVFP4 pipeline")
     if args.prepared_weights and args.fake_ep_size is not None:
         parser.error("--prepared-weights requires real execution")
+    if args.fast_math and args.pipeline not in MXFP8_PIPELINES:
+        parser.error("--fast-math is an MXFP8-only option")
     return args
 
 
@@ -111,6 +116,12 @@ def make_config(args: argparse.Namespace, activation: str) -> dist_moe.Config:
             format=dist_moe.BlockScaledFormat.NVFP4,
             pipeline=args.pipeline.removeprefix("nvfp4-"),
             use_four_over_six=args.use_four_over_six,
+        )
+    elif args.pipeline in MXFP8_PIPELINES:
+        block_scaled = dist_moe.BlockScaledConfig(
+            format=dist_moe.BlockScaledFormat.MXFP8_E4M3,
+            pipeline=args.pipeline,
+            fast_math=args.fast_math,
         )
     return dist_moe.Config(
         max_num_local_input_tokens=args.tokens,
@@ -389,8 +400,12 @@ def main(argv: Sequence[str] | None = None) -> None:
             props = torch.cuda.get_device_properties(device)
             result = {
                 "source_label": args.source_label,
+                "source_revision": args.source_revision,
+                "source_file": str(Path(dist_moe.__file__).resolve()),
+                "driver_file": str(Path(__file__).resolve()),
                 "pipeline": args.pipeline,
                 "use_four_over_six": args.use_four_over_six,
+                "fast_math": args.fast_math,
                 "mode": args.mode,
                 "world_size": world_size,
                 "local_tokens": args.tokens,

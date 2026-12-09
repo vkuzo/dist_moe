@@ -51,6 +51,7 @@ from .._environment import num_sms_per_device
 from ..activation_buffer import (
     validate_conditional_execution,
 )
+from ..pdl import pdl_launch_kwargs, pdl_wait_then_release
 from .comm_utils import get_flat_tid
 from .device_trap import device_trap_if
 
@@ -130,42 +131,27 @@ def _validate_routing_publication(
         raise ValueError("routing publication tensors must be on the input device")
 
 
-def copy_routing(
-    *,
-    expert_ids: torch.Tensor,
-    routing: torch.Tensor,
-    routing_token_count_1: torch.Tensor,
-    num_experts: int,
-    validate_expert_ids: bool,
-) -> None:
-    """Publish inference routing metadata with native stream semantics."""
-    _validate_routing_publication(
-        expert_ids=expert_ids,
-        routing=routing,
-        routing_token_count_1=routing_token_count_1,
-        device=expert_ids.device,
-    )
-    if validate_expert_ids:
-        valid = (expert_ids >= -1) & (expert_ids < num_experts)
-        torch._assert_async(
-            torch.all(valid),
-            "DistMoE expert ID is outside [-1, num_experts)",
-        )
-    routing.copy_(expert_ids)
-    routing_token_count_1.fill_(expert_ids.shape[0])
-
-
 def copy_routing_and_dispatch(
     *,
-    x: torch.Tensor,
-    dispatch: torch.Tensor,
+    x: torch.Tensor | None,
+    dispatch: torch.Tensor | None,
     expert_ids: torch.Tensor,
     routing: torch.Tensor,
     routing_token_count_1: torch.Tensor,
     num_experts: int,
     validate_expert_ids: bool,
 ) -> None:
-    """Publish actual T, routing IDs, and dense dispatch input in one launch."""
+    """Publish actual T, routing IDs, and dense dispatch input in one launch.
+
+    With ``x=None`` and ``dispatch=None``, it publishes only T and the routing IDs.
+    """
+    if (x is None) != (dispatch is None):
+        raise ValueError(
+            f"x and dispatch must both be tensors or both be None: x={x is not None}, "
+            f"dispatch={dispatch is not None}"
+        )
+    if x is None:
+        x = dispatch = routing.new_empty((0, 0), dtype=torch.bfloat16)
     if x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         raise TypeError("x must have dtype float16, bfloat16, or float32")
     if x.ndim != 2:
@@ -209,6 +195,7 @@ def copy_routing_and_dispatch(
         num_stages=_COPY_NUM_STAGES,
         NUM_EXPERTS=num_experts,
         VALIDATE_EXPERT_IDS=validate_expert_ids,
+        **pdl_launch_kwargs(),
     )
 
 
@@ -320,7 +307,9 @@ def _triton_copy_routing_and_dispatch(
     ROUTING_CONTIGUOUS: tl.constexpr,
     NUM_EXPERTS: tl.constexpr,
     VALIDATE_EXPERT_IDS: tl.constexpr,
+    PDL: tl.constexpr,
 ):
+    pdl_wait_then_release(PDL)
     # int64: pid * BLOCK_SIZE wraps int32 once the published payload exceeds 2**31 elements.
     block_start = tl.program_id(0).to(tl.int64) * BLOCK_SIZE
     offsets = block_start + tl.arange(0, BLOCK_SIZE)

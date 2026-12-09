@@ -15,7 +15,10 @@ import cutlass
 import torch
 
 from ..formats import (
+    canonical_situ_glu,
     canonical_swiglu_clamp,
+    SITU_GLU_GATE_BETA_DEFAULT,
+    SITU_GLU_UP_BETA_DEFAULT,
     SWIGLU_CLAMP_ALPHA_DEFAULT,
     SWIGLU_CLAMP_LIMIT_DEFAULT,
 )
@@ -40,6 +43,7 @@ from .blockscaled_grouped_gemm import (
     _parse_blockscaled_problem,
     _resolve_output_tensor,
     _resolve_weight_format,
+    _set_situ_glu_config,
     _set_swiglu_clamp_config,
     _torch_dtype,
     _torch_layout_signature,
@@ -118,7 +122,6 @@ from .tile_scheduler import CHUNKED_MEGA_WORK_INFO_FIELDS
 
 __all__ = [
     "ChunkedMegaBlockScaledGroupedGemmKernel",
-    "allocate_decode_counter_storage",
     "chunked_mega_blockscaled_grouped_gemm_fprop_swiglu_fwd",
     "derive_chunked_mega_pipeline_config",
 ]
@@ -684,6 +687,11 @@ def _get_chunked_kernel(  # noqa: C901
         SWIGLU_CLAMP_ALPHA_DEFAULT,
         SWIGLU_CLAMP_LIMIT_DEFAULT,
     ),
+    situ_glu_config: tuple[bool, float, float] = (
+        False,
+        SITU_GLU_GATE_BETA_DEFAULT,
+        SITU_GLU_UP_BETA_DEFAULT,
+    ),
     activation_ring_h1_done_offset: int = 0,
     weight_borrow_slots: int = 0,
     weight_borrow_work_offset: int = 0,
@@ -708,6 +716,7 @@ def _get_chunked_kernel(  # noqa: C901
         world_size,
         swiglu_fast_math,
         swiglu_clamp,
+        situ_glu_config,
         chunk_rows,
         quantize_dispatch,
         swiglu_row_quant_only,
@@ -742,6 +751,7 @@ def _get_chunked_kernel(  # noqa: C901
         if swiglu_fast_math:
             kernel_config["COMBINE_SWIGLU_FAST_MATH"] = True
         _set_swiglu_clamp_config(kernel_config, *swiglu_clamp)
+        _set_situ_glu_config(kernel_config, *situ_glu_config)
         if swiglu_row_quant_only:
             kernel_config["COMBINE_SWIGLU_ROW_QUANT_ONLY"] = True
         kernel_cls = (
@@ -943,6 +953,18 @@ def _chunked_mega_operand_layout(
         regions.append(_StaticOperandRegion(name, shape, dtype, cursor, size_bytes))
         cursor += size_bytes
 
+    # First, so routing can clear this view before the token tile is resolved
+    # (`_static_counters_view`).
+    reserve(
+        "counters",
+        (
+            _static_counter_count(
+                rows=rows, groups=groups, hidden_dim=hidden_dim, format=format
+            ),
+        ),
+        torch.int32,
+        4,
+    )
     for prefix, dim in (("x", hidden_dim), ("h2", intermediate_dim)):
         reserve(
             prefix + "_row_q",
@@ -984,20 +1006,6 @@ def _chunked_mega_operand_layout(
             _BF16_BYTES,
         )
     reserve("h3_descriptor", (1, hidden_dim), torch.bfloat16, _BF16_BYTES)
-    dispatch_done = sum(
-        base._mega_dispatch_done_counter_sizes(
-            rows=rows, dim=hidden_dim, num_groups=groups, format=format
-        )
-    )
-    activation_done = sum(
-        base._mega_forward_done_counter_sizes(rows=rows, format=format)
-    )
-    counter_splits = _pipeline_counter_storage_splits(
-        input_done_counter_size=dispatch_done,
-        activation_done_counter_size=activation_done,
-        pipeline_counter_size=_PIPELINE_COUNTER_SIZE,
-    )
-    reserve("counters", (sum(counter_splits),), torch.int32, 4)
     num_ctas = _CHUNKED_MEGA_NUM_CTAS
     grid_size = max(max(1, num_sms // num_ctas) * num_ctas, groups)
     reserve(
@@ -1200,31 +1208,43 @@ def _pipeline_counter_storage_splits(
     )
 
 
-def allocate_decode_counter_storage(
-    *,
-    rows: int,
-    num_groups: int,
-    hidden_dim: int,
-    format,
-    device: torch.device,
-) -> torch.Tensor:
-    """Allocate counters cleared by the decode routing preparation launch."""
+def _static_counter_count(*, rows: int, groups: int, hidden_dim: int, format) -> int:
+    """Int32 pipeline counters of a forward-only launch with `rows` capacity."""
     input_counter_sizes = base._mega_dispatch_done_counter_sizes(
         rows=rows,
         dim=hidden_dim,
-        num_groups=num_groups,
+        num_groups=groups,
         format=format,
     )
     activation_counter_sizes = base._mega_forward_done_counter_sizes(
         rows=rows,
         format=format,
     )
-    counter_splits = _pipeline_counter_storage_splits(
-        input_done_counter_size=sum(input_counter_sizes),
-        activation_done_counter_size=sum(activation_counter_sizes),
-        pipeline_counter_size=_PIPELINE_COUNTER_SIZE,
+    return sum(
+        _pipeline_counter_storage_splits(
+            input_done_counter_size=sum(input_counter_sizes),
+            activation_done_counter_size=sum(activation_counter_sizes),
+            pipeline_counter_size=_PIPELINE_COUNTER_SIZE,
+        )
     )
-    return torch.empty(sum(counter_splits), dtype=torch.int32, device=device)
+
+
+def _static_counters_view(
+    operand_storage: torch.Tensor, *, rows: int, groups: int, hidden_dim: int, format
+) -> torch.Tensor:
+    """Return the int32 counters at the front of static Mega `operand_storage`.
+
+    Same view for every token tile, so routing can zero it before the launch picks
+    one. Pass it to the launch as `counter_storage`.
+
+    Example:
+        >>> _static_counters_view(storage, rows=1024, groups=8, hidden_dim=256, format=MXFP8_E4M3).shape
+        torch.Size([109])  # storage[0:436] viewed as int32
+    """
+    count = _static_counter_count(
+        rows=rows, groups=groups, hidden_dim=hidden_dim, format=format
+    )
+    return operand_storage[: 4 * count].view(torch.int32)
 
 
 def _validate_interleaved_feature_tile(
@@ -1263,6 +1283,9 @@ def chunked_mega_blockscaled_grouped_gemm_fprop_swiglu_fwd(  # noqa: C901
     swiglu_clamped: bool = False,
     swiglu_alpha: float = SWIGLU_CLAMP_ALPHA_DEFAULT,
     swiglu_limit: float = SWIGLU_CLAMP_LIMIT_DEFAULT,
+    situ_glu: bool = False,
+    situ_glu_gate_beta: float = SITU_GLU_GATE_BETA_DEFAULT,
+    situ_glu_up_beta: float = SITU_GLU_UP_BETA_DEFAULT,
     chunk_rows: int | None = 512,
     return_x_wgrad_quant: bool = False,
     blockscaled_dispatch: bool = False,
@@ -1572,6 +1595,14 @@ def chunked_mega_blockscaled_grouped_gemm_fprop_swiglu_fwd(  # noqa: C901
     device_tensormap_relay = (
         kernel_format.b_dtype.width < 8 or deep_fc2_prefill
     ) and not nvfp4_long_groups
+    # At prefill, an explicit activation ring or lead window keeps the wave schedule.
+    explicit_schedule = (
+        activation_ring_chunks > 0
+        or mega_global_lead is not None
+        or "GLOBAL_LEAD_CHUNKS" in config
+    )
+    world_size = symm_mem_buffer.hdl.world_size
+    device_capability = torch.cuda.get_device_capability(w13.device)
     if inference_derived_config and mixed_operand_widths:
         config["PIPELINE_LEAD_CHUNKS"] = 1
         row_wave_size = num_sms * DEFAULT_BLOCKSCALED_GROUPED_GEMM_M_MULTIPLE_OF
@@ -1583,6 +1614,10 @@ def chunked_mega_blockscaled_grouped_gemm_fprop_swiglu_fwd(  # noqa: C901
             hidden_dim=hidden_dim,
             intermediate_dim=intermediate_dim,
             mixed_weight_format=True,
+            format=format,
+            explicit_schedule=explicit_schedule,
+            world_size=world_size,
+            device_capability=device_capability,
         )
         width_ratio = kernel_format.a_dtype.width // kernel_format.b_dtype.width
         config["STAGE_ALL_FC13"] = stage_all_fc13
@@ -1687,6 +1722,8 @@ def chunked_mega_blockscaled_grouped_gemm_fprop_swiglu_fwd(  # noqa: C901
         config["NUM_TILE_BUFFERS"] = 2
         if interleaved_fc13:
             config["PIPELINE_LEAD_CHUNKS"] = 8
+    # Stage-all ignores PIPELINE_LEAD_CHUNKS, so this lead reaches only calls that
+    # keep the wave schedule (`_stage_all_fc13`).
     if auto_config and _use_t6_mxfp8_prefill_lead(
         format=format,
         rows=rows,
@@ -1723,6 +1760,10 @@ def chunked_mega_blockscaled_grouped_gemm_fprop_swiglu_fwd(  # noqa: C901
                 hidden_dim=hidden_dim,
                 intermediate_dim=intermediate_dim,
                 mixed_weight_format=mixed_operand_widths,
+                format=format,
+                explicit_schedule=explicit_schedule,
+                world_size=world_size,
+                device_capability=device_capability,
             ),
         )
     )
@@ -1843,9 +1884,10 @@ def chunked_mega_blockscaled_grouped_gemm_fprop_swiglu_fwd(  # noqa: C901
     # In-kernel descriptor preparation needs the counters precleared, since
     # the prepare launch that would zero them is gone. Flagged before the
     # stage fit so it budgets the descriptor scratch; an activation ring that
-    # survives normalization below clears it again.
+    # survives normalization below clears it again. Device maps forced on above
+    # keep the prepare launch: callers preclear counters only for host maps.
     fold_tensormap_prep = (
-        use_device_tensormaps
+        source_device_tensormaps
         and counter_storage is not None
         and not borrow_slots
         and activation_buffer is None
@@ -1962,7 +2004,15 @@ def chunked_mega_blockscaled_grouped_gemm_fprop_swiglu_fwd(  # noqa: C901
         # measured 3.2-6.7% faster on EP8-EP64. When the activation ring is
         # on, the window must stay strictly inside the ring extent for the
         # slot-reuse handshake to stay deadlock-free.
-        avg_chunks_per_group = rows / max(groups, 1) / chunk_rows
+        # Count chunks from the routed-row estimate when there is one. `rows` is
+        # the padded receive capacity, about the scratch capacity factor times the
+        # routed rows: at factor 4 it would turn the window off above 2 routed
+        # chunks per group.
+        avg_chunks_per_group = (
+            routed_chunks_per_group
+            if routed_chunks_per_group is not None
+            else rows / max(groups, 1) / chunk_rows
+        )
         nvfp4_short_groups = (
             format is NVFP4
             and routed_prefill
@@ -1990,9 +2040,9 @@ def chunked_mega_blockscaled_grouped_gemm_fprop_swiglu_fwd(  # noqa: C901
             if default_lead > 0:
                 config["GLOBAL_LEAD_CHUNKS"] = default_lead
     if stage_all_fc13:
-        # Stage-all configs (decode) subsume any lead window; the knob
-        # targets the interleaved schedules, so drop it rather than reject a
-        # config reused across regimes.
+        # Stage-all configs subsume any lead window. The knob targets the
+        # interleaved schedules, so drop it rather than reject a config reused
+        # across regimes.
         config.pop("GLOBAL_LEAD_CHUNKS", None)
     if activation_ring_chunks > 0:
         ring_unsupported = None
@@ -2423,7 +2473,6 @@ def chunked_mega_blockscaled_grouped_gemm_fprop_swiglu_fwd(  # noqa: C901
                 activation_ring_counter_size + weight_borrow_counter_size
             ),
         )
-    world_size = symm_mem_buffer.hdl.world_size
     vector_dispatch_scale_copy = _use_vector_dispatch_scale_copy(
         format=format,
         hidden_dim=hidden_dim,
@@ -2441,6 +2490,11 @@ def chunked_mega_blockscaled_grouped_gemm_fprop_swiglu_fwd(  # noqa: C901
     weight_borrow_work_offset = 0
     weight_borrow_done_offset = 0
     swiglu_clamp = canonical_swiglu_clamp(swiglu_clamped, swiglu_alpha, swiglu_limit)
+    situ_glu_config = canonical_situ_glu(
+        situ_glu,
+        situ_glu_gate_beta,
+        situ_glu_up_beta,
+    )
     if (
         auto_inference_tuning
         and auto_decode_config
@@ -2552,6 +2606,7 @@ def chunked_mega_blockscaled_grouped_gemm_fprop_swiglu_fwd(  # noqa: C901
         groups=groups,
         swiglu_fast_math=swiglu_fast_math,
         swiglu_clamp=swiglu_clamp,
+        situ_glu_config=situ_glu_config,
         chunk_rows=chunk_rows,
         quantize_dispatch=not blockscaled_dispatch,
         swiglu_row_quant_only=not return_h2_wgrad_quant,
@@ -2694,6 +2749,7 @@ def chunked_mega_blockscaled_grouped_gemm_fprop_swiglu_fwd(  # noqa: C901
         fc2_elem_sizes,
         swiglu_fast_math,
         swiglu_clamp,
+        situ_glu_config,
         blockscaled_dispatch,
         use_four_over_six,
         nvfp4_high_throughput,

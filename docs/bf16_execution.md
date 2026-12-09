@@ -143,6 +143,11 @@ the same context without a reset. This is distinct from
 | 7 | `dist_grouped_gemm_fprop_combine()` | BF16 `h2` and W2 | BF16 route outputs in peer combine buffers | symmetric peer HBM, optionally copied to the slot | remote stores complete before the following barrier |
 | 8 | postprocess plus `scale_and_sum()` | local route outputs and router scores | BF16 `output_TD` | ordinary local HBM returned to the caller | consumes combine rows after the EP barrier |
 
+In inference, the registered op launches this chain with programmatic dependent
+launch (`kernels/pdl.py`) for calls of up to 512 tokens per GPU: each kernel waits
+for its predecessor before its first global read or write, then lets its successor
+be scheduled. Launches overlap the predecessor's tail. Data order is unchanged.
+
 ### 1. Publish route IDs and source activations
 
 `copy_routing_and_dispatch()` places local route IDs and source activations in
@@ -168,6 +173,8 @@ rows per local expert and produce:
 - `num_tokens_per_rank` and the local received-row count.
 
 These tensors live in ordinary local HBM or context-owned routing workspace.
+Inference routing also zeroes the two grouped-GEMM counter tensors, so the
+dispatch and combine launches skip their own memsets.
 The BF16 path does not add per-expert row padding. The operation never
 transfers route counts to the CPU.
 
@@ -219,6 +226,11 @@ interleaved TMA view to bring each gate/up pair into one epilogue subtile;
 it does not allocate or retain a second weight or activation layout. Both
 `h1` and `h2` are written to the existing planner destinations. Their
 `int64[1]` byte offsets are read on device, not copied to the host.
+Inference with an interleaved `PreparedBf16Weight` W13 is the exception. W13
+itself is interleaved, and only `h2` is written. Any config whose epilogue
+subtiles are multiples of 32 columns fuses, swapped included. Other presets
+raise when the kernel compiles (see
+[interleaved W13](bf16_kernel_design.md#interleaved-w13)).
 
 Forward fusion is selected only for plain or clamped SwiGLU, when clip counters are absent and the
 resolved preset passes the native geometry check: `F` is divisible by 32,
@@ -250,17 +262,17 @@ context values used identically in forward, backward, and conditional forward
 recomputation.
 
 With `dist_moe.Config(activation="situ_glu")`, the kernel evaluates bounded
-SiTU-GLU as `(situ_glu_beta * tanh(g / situ_glu_beta) * sigmoid(g)) *
-(situ_glu_linear_beta * tanh(u / situ_glu_linear_beta))`. `situ_glu_beta` and
-`situ_glu_linear_beta` are static context values used identically in forward,
-backward, and conditional forward recomputation. This variant is currently
-available only for BF16 execution and retains the standalone forward and
-backward activation kernels; native fused SwiGLU epilogues do not implement
-SiTU-GLU. The shared launchers use the dedicated
+SiTU-GLU as `(situ_glu_gate_beta * tanh(g / situ_glu_gate_beta) * sigmoid(g)) *
+(situ_glu_up_beta * tanh(u / situ_glu_up_beta))`. `situ_glu_gate_beta` and
+`situ_glu_up_beta` are static context values used identically in forward,
+backward, and conditional forward recomputation. BF16 retains the standalone
+forward and backward activation kernels; native fused SwiGLU epilogues do not
+implement SiTU-GLU. The shared launchers use the dedicated
 [`situ_glu.py`](../dist_moe/kernels/triton/situ_glu.py) arithmetic helpers
 without changing tiling, pointer chasing, or gradient-store order.
+For MXFP8 support, see [MXFP8 execution](mxfp8_execution.md).
 
-Both tanhs use precise CUDA math. For `situ_glu_beta=4.0`, forward and backward
+Both tanhs use precise CUDA math. For `situ_glu_gate_beta=4.0`, forward and backward
 reuse `t = tanh(g / 4)` via `sigmoid(g) = 0.5 + t / (1 + t * t)` instead of
 evaluating a separate exponential. This identity is exact in real arithmetic,
 not bitwise identical to an independent FP32 sigmoid. Other positive bounds

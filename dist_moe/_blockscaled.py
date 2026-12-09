@@ -21,6 +21,7 @@ from torch.utils._python_dispatch import _get_current_dispatch_mode
 
 from . import _blockscaled_ops as dist_bs_gemm
 from ._activation_buffer import (
+    _plan_max_recv_tokens,
     ActivationBuffer,
     BackwardPlan,
     BLOCKSCALED_DISPATCH_ROW_ALIGNMENT_BYTES,
@@ -78,14 +79,12 @@ from ._postprocess import (
 )
 from ._quantization import quantize_for_format
 from ._routing_metadata import (
-    _routing_ptrs_size,
     dist_dispatch_routing,
 )
 from ._triton_ops import (
     conditional_copy_activations,
     copy_activation_to_dispatch,
     copy_dispatch_to_activation,
-    copy_routing,
     copy_routing_and_dispatch,
     reduce_from_topk,
     symmetric_memory_barrier,
@@ -115,6 +114,7 @@ from .kernels.blockscaled_quantize import (
 )
 from .kernels.config import (
     BLOCKSCALED_DISPATCH_DIM_ALIGNMENT,
+    DEFAULT_BLOCKSCALED_GROUPED_GEMM_M_MULTIPLE_OF,
     uses_paged_blockscaled_scale_rows,
 )
 from .kernels.inference_config import _inference_routing_multiple
@@ -1970,36 +1970,59 @@ def _routing_m_multiple(
     return dist_bs_gemm.DEFAULT_M_MULTIPLE_OF
 
 
-def _async_max_num_recv_tokens(
+def _scratch_imbalance_factor(
+    activation_buffer: ActivationBuffer, default_factor: float
+) -> float:
+    """Return the receive imbalance that block-scaled scratch offsets cover.
+
+    Args:
+        activation_buffer: Context activation buffer.
+        default_factor: Configured device scratch capacity factor.
+
+    Returns:
+        The buffer's scratch capacity factor when set, else ``default_factor``.
+    """
+    if activation_buffer.scratch_capacity_factor is None:
+        return default_factor
+    return activation_buffer.scratch_capacity_factor
+
+
+def _async_training_recv_capacity(
     *,
-    blockscaled_training: bool,
-    world_size: int,
+    activation_buffer: ActivationBuffer,
+    default_imbalance_factor: float,
     num_tokens: int,
     topk: int,
     num_local_experts: int,
-    routing_m_multiple: int | None,
-) -> int | None:
-    """Return the topology-capped training receive capacity.
+    world_size: int,
+) -> int:
+    """Return the padded receive-row capacity of block-scaled training.
+
+    Routing traps when a rank receives more padded rows, and the routing
+    pointer tables saved for backward have exactly this length. The real
+    forward and the fake forward metadata must both use this function.
 
     Args:
-        blockscaled_training: Whether fixed activation offsets are required.
-        world_size: Expert-parallel group size.
+        activation_buffer: Context activation buffer.
+        default_imbalance_factor: Configured device scratch capacity factor.
         num_tokens: Local input token count.
         topk: Experts selected per token.
         num_local_experts: Experts owned by one rank.
-        routing_m_multiple: Per-expert padding multiple.
+        world_size: Expert-parallel group size.
 
     Returns:
-        Maximum padded receive rows, or ``None`` for inference.
+        Topology-clamped, row-padded receive capacity.
     """
-    if not blockscaled_training:
-        return None
-    return _routing_ptrs_size(
-        world_size=world_size,
+    return _plan_max_recv_tokens(
         num_tokens=num_tokens,
         topk=topk,
+        imbalance_factor=_scratch_imbalance_factor(
+            activation_buffer, default_imbalance_factor
+        ),
         num_local_experts=num_local_experts,
-        m_multiple_of=0 if routing_m_multiple is None else routing_m_multiple,
+        routing_world_size=world_size,
+        routing_m_multiple_of=dist_bs_gemm.DEFAULT_M_MULTIPLE_OF,
+        max_num_recv_tokens=None,
     )
 
 
@@ -2063,6 +2086,7 @@ def _async_model_config(
 
 
 _SWIGLU_CLAMPED = "swiglu_clamped"
+_SITU_GLU = "situ_glu"
 
 
 def _postprocess_save_condition(
@@ -2148,6 +2172,8 @@ class _BlockScaledAutograd(torch.autograd.Function):
         activation: str = "swiglu",
         swiglu_alpha: float = 1.702,
         swiglu_limit: float = 7.0,
+        situ_glu_gate_beta: float = 4.0,
+        situ_glu_up_beta: float = 25.0,
         activation_slot_id_1: torch.Tensor | None = None,
         num_moe_layers_in_slot: int | None = None,
         validate_expert_ids: bool = False,
@@ -2201,6 +2227,8 @@ class _BlockScaledAutograd(torch.autograd.Function):
             activation: SwiGLU variant.
             swiglu_alpha: Clamped-SwiGLU alpha.
             swiglu_limit: Clamped-SwiGLU input limit.
+            situ_glu_gate_beta: Gate tanh bound for SiTU-GLU.
+            situ_glu_up_beta: Up-projection tanh bound for SiTU-GLU.
             activation_slot_id_1: Device scalar selecting the activation slot.
             num_moe_layers_in_slot: Static layer count used to bound the
                 selected pipeline activation slot.
@@ -2279,6 +2307,8 @@ class _BlockScaledAutograd(torch.autograd.Function):
         ctx.activation = activation
         ctx.swiglu_alpha = swiglu_alpha
         ctx.swiglu_limit = swiglu_limit
+        ctx.situ_glu_gate_beta = situ_glu_gate_beta
+        ctx.situ_glu_up_beta = situ_glu_up_beta
         ctx.wgrad_output_dtype = wgrad_output_dtype
         ctx.wgrad_destination_fn = wgrad_destination_fn
         ctx.inference_mode = inference_mode
@@ -2350,7 +2380,7 @@ class _BlockScaledAutograd(torch.autograd.Function):
         dispatch_buffer = comm_buffer.dispatch
         combine_buffer = comm_buffer.combine
 
-        # Copy expert_ids to routing buffer (always int16; copy_ casts).
+        # Publish expert_ids to the routing buffer (always int16: the store casts).
         local_rank = dist.get_rank(comm_group)
         local_routing_buffer = _routing_ids_view(
             routing_buffer,
@@ -2366,7 +2396,9 @@ class _BlockScaledAutograd(torch.autograd.Function):
             assert x_TD.ndim == 2
             dispatch_stride_bytes = None
             if fprop_inference_mode or blockscaled_dispatch:
-                copy_routing(
+                copy_routing_and_dispatch(
+                    x=None,
+                    dispatch=None,
                     expert_ids=topk_expert_ids_TK,
                     routing=local_routing_buffer,
                     routing_token_count_1=routing_token_count_1,
@@ -2406,10 +2438,8 @@ class _BlockScaledAutograd(torch.autograd.Function):
         )
         routing_world_size = dist.get_world_size(comm_group)
         local_expert_count = w13_compute_EFD.shape[0]
-        scratch_imbalance_factor = (
-            max_imbalance_factor
-            if activation_buffer.scratch_capacity_factor is None
-            else activation_buffer.scratch_capacity_factor
+        scratch_imbalance_factor = _scratch_imbalance_factor(
+            activation_buffer, max_imbalance_factor
         )
         model_config = _async_model_config(
             dtype=x_TD.dtype,
@@ -2426,16 +2456,48 @@ class _BlockScaledAutograd(torch.autograd.Function):
             routing_m_multiple=routing_m_multiple,
             max_num_recv_tokens=blockscaled_cfg.routing_capacity
             if inference_mode
-            else _async_max_num_recv_tokens(
-                blockscaled_training=not inference_mode,
-                world_size=routing_world_size,
+            else _async_training_recv_capacity(
+                activation_buffer=activation_buffer,
+                default_imbalance_factor=max_imbalance_factor,
                 num_tokens=num_tokens,
                 topk=topk,
                 num_local_experts=local_expert_count,
-                routing_m_multiple=routing_m_multiple,
+                world_size=routing_world_size,
             ),
             blockscaled_cfg=blockscaled_cfg,
         )
+
+        capacity_rows = model_config.max_recv_tokens
+        if inference_mode and blockscaled_cfg.mega:
+            # Descriptor and tile allocation is 128-aligned. Routing's logical
+            # padded-row overflow bound is unchanged.
+            alignment = DEFAULT_BLOCKSCALED_GROUPED_GEMM_M_MULTIPLE_OF
+            capacity_rows = (capacity_rows + alignment - 1) // alignment * alignment
+        # Routing zeroes Mega's counters (decode routing in its clear launch, general
+        # routing with a memset), so Mega skips its own memset. With device tensor
+        # maps Mega keeps its own clearing: precleared counters switch it to
+        # in-kernel descriptor preparation, which is slower.
+        # Read the flag as the launcher does: bool(config.pop(..., True)).
+        host_tensormaps = config is not None and not config.get(
+            "USE_DEVICE_TENSORMAPS", True
+        )
+        mega_counters = None
+        if static_inference_storage and host_tensormaps:
+            from .kernels.chunked_mega_blockscaled_grouped_gemm import (
+                _static_counters_view,
+            )
+
+            # TODO: zero only the counters this call's T can touch, as BF16 does.
+            # Each counter segment (input done, activation done, pipeline) is sized
+            # from capacity_rows and touched as a prefix: it needs a bound per
+            # segment.
+            mega_counters = _static_counters_view(
+                activation_buffer.buffer,
+                rows=capacity_rows,
+                groups=local_expert_count,
+                hidden_dim=hidden_dim,
+                format=_kernel_format(blockscaled_cfg.format),
+            )
 
         with record_function("moe_dispatch_routing"):
             routing = dist_dispatch_routing(
@@ -2452,8 +2514,11 @@ class _BlockScaledAutograd(torch.autograd.Function):
                 use_low_latency=fprop_inference_mode,
                 max_num_recv_tokens=model_config.max_recv_tokens,
                 pointer_capacity_multiple_of=(
-                    128 if fprop_inference_mode and blockscaled_cfg.mega else 1
+                    DEFAULT_BLOCKSCALED_GROUPED_GEMM_M_MULTIPLE_OF
+                    if fprop_inference_mode and blockscaled_cfg.mega
+                    else 1
                 ),
+                counter_workspaces=() if mega_counters is None else (mega_counters,),
             )
 
             num_tokens_per_local_expert_E = routing.num_tokens_per_local_experts
@@ -2522,11 +2587,6 @@ class _BlockScaledAutograd(torch.autograd.Function):
                         and forward_plan.blockscaled is not None
                     )
                     blockscaled_forward_plan = forward_plan.blockscaled
-                capacity_rows = model_config.max_recv_tokens
-                if fprop_inference_mode and blockscaled_cfg.mega:
-                    # Descriptor/tile allocation is 128-aligned; routing's
-                    # logical padded-row overflow bound remains unchanged.
-                    capacity_rows = (capacity_rows + 127) // 128 * 128
                 if blockscaled_cfg.mega:
                     mega_result = (
                         dist_blockscaled_grouped_gemm_fprop_swiglu_fwd_dispatch_combine(
@@ -2558,6 +2618,9 @@ class _BlockScaledAutograd(torch.autograd.Function):
                             swiglu_clamped=activation == _SWIGLU_CLAMPED,
                             swiglu_alpha=swiglu_alpha,
                             swiglu_limit=swiglu_limit,
+                            situ_glu=activation == _SITU_GLU,
+                            situ_glu_gate_beta=situ_glu_gate_beta,
+                            situ_glu_up_beta=situ_glu_up_beta,
                             return_x_wgrad_quant=save_col_quant,
                             blockscaled_dispatch=blockscaled_dispatch,
                             use_four_over_six=blockscaled_cfg.use_four_over_six,
@@ -2572,6 +2635,7 @@ class _BlockScaledAutograd(torch.autograd.Function):
                                 if static_inference_storage
                                 else None
                             ),
+                            counter_storage=mega_counters,
                             activation_offsets=(
                                 None
                                 if blockscaled_forward_plan is None
@@ -2725,6 +2789,9 @@ class _BlockScaledAutograd(torch.autograd.Function):
                             swiglu_clamped=activation == _SWIGLU_CLAMPED,
                             swiglu_alpha=swiglu_alpha,
                             swiglu_limit=swiglu_limit,
+                            situ_glu=activation == _SITU_GLU,
+                            situ_glu_gate_beta=situ_glu_gate_beta,
+                            situ_glu_up_beta=situ_glu_up_beta,
                             activation_buffer=activation_buffer.buffer,
                             activation_offsets=forward_plan.blockscaled.combine_offsets,
                             num_recv_tokens=capacity_rows,
@@ -2737,6 +2804,9 @@ class _BlockScaledAutograd(torch.autograd.Function):
                     # Training also emits the column-quantized WGRAD operand;
                     # inference returns only the combined output tensor.
                     h3_MD = combine_result[0] if save_col_quant else combine_result
+                # The postprocess takes route-wise rows, [num_tokens * topk, D], as
+                # on the BF16 path.
+                h3_MD = h3_MD.view(-1, hidden_dim)[: num_tokens * topk]
 
         w13_handle_tensors = None
         w2_handle_tensors = None
@@ -2878,6 +2948,8 @@ class _BlockScaledAutograd(torch.autograd.Function):
         activation = ctx.activation
         swiglu_alpha = ctx.swiglu_alpha
         swiglu_limit = ctx.swiglu_limit
+        situ_glu_gate_beta = ctx.situ_glu_gate_beta
+        situ_glu_up_beta = ctx.situ_glu_up_beta
         expert_postprocess_output_dtype = ctx.expert_postprocess_output_dtype
         topk = ctx.topk
         num_tokens = ctx.num_local_input_tokens
@@ -3095,7 +3167,7 @@ class _BlockScaledAutograd(torch.autograd.Function):
                 grad_topk_scores_TK,
                 None if external_wgrad_destination else grad_w13_EFD,
                 None if external_wgrad_destination else grad_w2_EDF,
-                *((None,) * 38),
+                *((None,) * 40),
             )
 
         # 3. Reconstruct typed plan views from the saved scalar offsets. The
@@ -3187,6 +3259,9 @@ class _BlockScaledAutograd(torch.autograd.Function):
                         swiglu_clamped=activation == _SWIGLU_CLAMPED,
                         swiglu_alpha=swiglu_alpha,
                         swiglu_limit=swiglu_limit,
+                        situ_glu=activation == _SITU_GLU,
+                        situ_glu_gate_beta=situ_glu_gate_beta,
+                        situ_glu_up_beta=situ_glu_up_beta,
                         blockscaled_dispatch=False,
                         use_four_over_six=blockscaled_cfg.use_four_over_six,
                         return_x_wgrad_quant=save_col_quant,
@@ -3248,6 +3323,9 @@ class _BlockScaledAutograd(torch.autograd.Function):
                         swiglu_clamped=activation == _SWIGLU_CLAMPED,
                         swiglu_alpha=swiglu_alpha,
                         swiglu_limit=swiglu_limit,
+                        situ_glu=activation == _SITU_GLU,
+                        situ_glu_gate_beta=situ_glu_gate_beta,
+                        situ_glu_up_beta=situ_glu_up_beta,
                         activation_buffer=activation_buffer.buffer,
                         activation_offsets=backward_plan.blockscaled.recompute_combine_offsets,
                         conditional_execution=conditional_recompute,
@@ -3257,6 +3335,8 @@ class _BlockScaledAutograd(torch.autograd.Function):
                     h3_saved = (
                         recomputed_combine[0] if save_col_quant else recomputed_combine
                     )
+                # Match the route-wise [num_tokens * topk, D] rows of the forward.
+                h3_saved = h3_saved.view(-1, hidden_dim)[: num_tokens * topk]
 
             if not postprocess.fuses_saved_copy_into_reduction:
                 conditional_copy_activations(
@@ -3472,6 +3552,9 @@ class _BlockScaledAutograd(torch.autograd.Function):
                             swiglu_clamped=activation == _SWIGLU_CLAMPED,
                             swiglu_alpha=swiglu_alpha,
                             swiglu_limit=swiglu_limit,
+                            situ_glu=activation == _SITU_GLU,
+                            situ_glu_gate_beta=situ_glu_gate_beta,
+                            situ_glu_up_beta=situ_glu_up_beta,
                             activation_buffer=activation_buffer.buffer,
                             activation_offsets=backward_plan.blockscaled.fc13_mega_offsets,
                         )
@@ -3498,6 +3581,9 @@ class _BlockScaledAutograd(torch.autograd.Function):
                             swiglu_clamped=activation == _SWIGLU_CLAMPED,
                             swiglu_alpha=swiglu_alpha,
                             swiglu_limit=swiglu_limit,
+                            situ_glu=activation == _SITU_GLU,
+                            situ_glu_gate_beta=situ_glu_gate_beta,
+                            situ_glu_up_beta=situ_glu_up_beta,
                             activation_buffer=activation_buffer.buffer,
                             activation_offsets=backward_plan.blockscaled.fc13_dgrad_offsets,
                             num_recv_tokens=capacity_rows,
@@ -3561,7 +3647,7 @@ class _BlockScaledAutograd(torch.autograd.Function):
             grad_topk_scores_TK,
             None if external_wgrad_destination else grad_w13_EFD,
             None if external_wgrad_destination else grad_w2_EDF,
-            *((None,) * 38),
+            *((None,) * 40),
         )
 
 
@@ -3644,6 +3730,8 @@ def _run_blockscaled_eager(
     activation: str = "swiglu",
     swiglu_alpha: float = 1.702,
     swiglu_limit: float = 7.0,
+    situ_glu_gate_beta: float = 4.0,
+    situ_glu_up_beta: float = 25.0,
     activation_slot_id_1: torch.Tensor | None = None,
     num_moe_layers_in_slot: int | None = None,
     validate_expert_ids: bool = False,
@@ -3691,6 +3779,8 @@ def _run_blockscaled_eager(
         activation: SwiGLU implementation selected by the caller.
         swiglu_alpha: Sigmoid multiplier for clamped SwiGLU.
         swiglu_limit: Symmetric preactivation limit for clamped SwiGLU.
+        situ_glu_gate_beta: Gate tanh bound for SiTU-GLU.
+        situ_glu_up_beta: Up-projection tanh bound for SiTU-GLU.
         activation_slot_id_1: Optional graph-stable activation-stack index.
         num_moe_layers_in_slot: Static number of MoE layers sharing the
             selected activation slot.
@@ -3733,6 +3823,9 @@ def _run_blockscaled_eager(
         raise ValueError(
             "pre-quantized weight tuples cannot be combined with weights_preprocess_fn"
         )
+    # Inference (save_for_backward False) runs no backward: nothing accumulates
+    # into .grad, so the weights need not require grad.
+    inplace_wgrad_accum = inplace_wgrad_accum and save_for_backward
     w13_native = w13_spec.w_native
     w2_native = w2_spec.w_native
 
@@ -3868,6 +3961,8 @@ def _run_blockscaled_eager(
         activation,
         swiglu_alpha,
         swiglu_limit,
+        situ_glu_gate_beta,
+        situ_glu_up_beta,
         (
             activation_buffer.activation_slot_id_1
             if activation_slot_id_1 is None
@@ -4351,12 +4446,15 @@ def _block_scaled_forward_metadata(
     kernel_format = _kernel_block_scaled_format(policy.format)
     world_size = dist.get_world_size(context.group)
     local_experts = w13_EFD.shape[0]
-    pointer_count = _routing_ptrs_size(
-        world_size=world_size,
+    activation_buffer = context.activation_buffer
+    assert activation_buffer is not None
+    pointer_count = _async_training_recv_capacity(
+        activation_buffer=activation_buffer,
+        default_imbalance_factor=context.config.device_scratch_capacity_factor,
         num_tokens=x_TD.shape[0],
         topk=context.top_k,
         num_local_experts=local_experts,
-        m_multiple_of=dist_bs_gemm.DEFAULT_M_MULTIPLE_OF,
+        world_size=world_size,
     )
     integer = topk_expert_ids_TK.new_empty
     w13_qdata, *_ = prepared[:_PREPARED_WEIGHT_OPERAND_COUNT]
@@ -4519,6 +4617,8 @@ def _run_async_forward(
         activation=context.config.activation,
         swiglu_alpha=context.config.swiglu_alpha,
         swiglu_limit=context.config.swiglu_limit,
+        situ_glu_gate_beta=context.config.situ_glu_gate_beta,
+        situ_glu_up_beta=context.config.situ_glu_up_beta,
         activation_slot_id_1=activation_slot_id_1,
         num_moe_layers_in_slot=num_moe_layers_in_slot,
         validate_expert_ids=validate_expert_ids,
@@ -4608,23 +4708,34 @@ def _block_scaled_forward_op(
         x_TD=x_TD,
         topk_expert_ids_TK=topk_expert_ids_TK,
         topk_scores_TK=topk_scores_TK,
+        inference_mode=context.config.inference,
     )
-    output_TD = _run_async_forward(
-        kernel_ctx,
-        x_TD,
-        topk_expert_ids_TK,
-        topk_scores_TK,
-        w13_EFD,
-        w2_EDF,
-        prepared,
-        context,
-        postprocess,
-        activation_slot_id_1,
-        num_moe_layers_in_slot,
-        save_for_backward,
-        validate_expert_ids,
-        interleaved_fc13,
-    )
+    # Registered-op inference launches its kernel chain with PDL (kernels/pdl.py),
+    # as the BF16 op does. The PDL-capable Triton kernels overlap their launch.
+    # TODO: the CuTe activation-quant and Mega kernels launch without PDL. Adding
+    # use_pdl, as the BF16 GEMMs have, would hide two more launch gaps at decode
+    # (not measured). It waits because each is a kernel change: each kernel needs
+    # its wait before its first global access, plus the tests and evidence that
+    # CONTRIBUTING.md "Kernel changes" asks for.
+    from .kernels.pdl import pdl_launches
+
+    with pdl_launches(context.config.inference):
+        output_TD = _run_async_forward(
+            kernel_ctx,
+            x_TD,
+            topk_expert_ids_TK,
+            topk_scores_TK,
+            w13_EFD,
+            w2_EDF,
+            prepared,
+            context,
+            postprocess,
+            activation_slot_id_1,
+            num_moe_layers_in_slot,
+            save_for_backward,
+            validate_expert_ids,
+            interleaved_fc13,
+        )
     if not save_for_backward:
         return output_TD, _block_scaled_forward_metadata(
             x_TD,
@@ -4909,6 +5020,7 @@ def _run_block_scaled_registered_backward(
         x_TD=grad_output_TD,
         topk_expert_ids_TK=topk_expert_ids_TK,
         topk_scores_TK=topk_scores_TK,
+        inference_mode=False,
     )
     weights: list[torch.Tensor | None] = list(state[_BACKWARD_WEIGHT_STATE])
     recompute_dynamic_weight_quants = (
@@ -4956,10 +5068,8 @@ def _run_block_scaled_registered_backward(
             intermediate_dim=context.config.intermediate_dim,
             num_tokens=grad_output_TD.shape[0],
             topk=context.top_k,
-            max_imbalance_factor=(
-                context.config.device_scratch_capacity_factor
-                if activation_buffer.scratch_capacity_factor is None
-                else activation_buffer.scratch_capacity_factor
+            max_imbalance_factor=_scratch_imbalance_factor(
+                activation_buffer, context.config.device_scratch_capacity_factor
             ),
             num_moe_layers=context.config.max_moe_layers_per_activation_slot,
             num_local_experts=logical_w13_shape[0],
@@ -4974,6 +5084,8 @@ def _run_block_scaled_registered_backward(
         activation=context.config.activation,
         swiglu_alpha=context.config.swiglu_alpha,
         swiglu_limit=context.config.swiglu_limit,
+        situ_glu_gate_beta=context.config.situ_glu_gate_beta,
+        situ_glu_up_beta=context.config.situ_glu_up_beta,
     )
     routing = state[_BACKWARD_ROUTING_STATE]
     (
@@ -5759,6 +5871,8 @@ def _run_blockscaled(  # noqa: C901 -- validate and dispatch one public executio
         activation=context.config.activation,
         swiglu_alpha=context.config.swiglu_alpha,
         swiglu_limit=context.config.swiglu_limit,
+        situ_glu_gate_beta=context.config.situ_glu_gate_beta,
+        situ_glu_up_beta=context.config.situ_glu_up_beta,
         activation_slot_id_1=activation_buffer.activation_slot_id_1,
         num_moe_layers_in_slot=activation_buffer._num_moe_layers_in_selected_slot,
         validate_expert_ids=options.validate_expert_ids,

@@ -14,6 +14,7 @@ from benchmarks.swiglu import (
     ACTIVATIONS,
     GRADIENT_INPUTS,
     make_config,
+    MXFP8_PIPELINES,
     NVFP4_MEGA,
     NVFP4_PIPELINES,
     NVFP4_STAGED,
@@ -47,10 +48,10 @@ class SwigluBenchmarkTest(unittest.TestCase):
                     self.assertEqual(config.num_activation_slots, 1)
                     self.assertIs(config.wgrad_dtype, torch.bfloat16)
                     self.assertIsNone(config.vmm)
-                    self.assertEqual(config.situ_glu_beta, 4.0)
-                    self.assertEqual(config.situ_glu_linear_beta, 25.0)
+                    self.assertEqual(config.situ_glu_gate_beta, 4.0)
+                    self.assertEqual(config.situ_glu_up_beta, 25.0)
 
-    def test_pipeline_selects_bf16_or_nvfp4_config(self) -> None:
+    def test_pipeline_selects_bf16_or_blockscaled_config(self) -> None:
         """Map each CLI pipeline to the intended public compute policy."""
         for pipeline in PIPELINES:
             with self.subTest(pipeline=pipeline):
@@ -60,10 +61,12 @@ class SwigluBenchmarkTest(unittest.TestCase):
                     self.assertIsNone(config.block_scaled)
                 else:
                     assert config.block_scaled is not None
-                    self.assertIs(
-                        config.block_scaled.format,
-                        dist_moe.BlockScaledFormat.NVFP4,
+                    expected_format = (
+                        dist_moe.BlockScaledFormat.MXFP8_E4M3
+                        if pipeline in MXFP8_PIPELINES
+                        else dist_moe.BlockScaledFormat.NVFP4
                     )
+                    self.assertIs(config.block_scaled.format, expected_format)
                     self.assertEqual(
                         config.block_scaled.pipeline,
                         pipeline.removeprefix("nvfp4-"),
@@ -75,10 +78,10 @@ class SwigluBenchmarkTest(unittest.TestCase):
         self.assertEqual(
             (bf16.hidden, bf16.intermediate, bf16.experts), (3584, 3072, 8)
         )
-        for pipeline in NVFP4_PIPELINES:
-            nvfp4 = parse_args(["--pipeline", pipeline])
+        for pipeline in PIPELINES:
+            args = parse_args(["--pipeline", pipeline])
             self.assertEqual(
-                (nvfp4.hidden, nvfp4.intermediate, nvfp4.experts),
+                (args.hidden, args.intermediate, args.experts),
                 (3584, 3072, 8),
             )
 
@@ -144,3 +147,14 @@ class SwigluBenchmarkTest(unittest.TestCase):
                     RuntimeError, rf"{name}\.grad \(input {missing_index}\)"
                 ):
                     snapshot_gradients(inputs)
+
+    def test_fast_math_is_explicit_and_mxfp8_only(self) -> None:
+        """Do not silently change BF16 precision to match a fused backend."""
+        with self.assertRaises(SystemExit):
+            parse_args(["--fast-math", "--pipeline", "bf16"])
+        for pipeline in ("staged", "mega"):
+            args = parse_args(["--pipeline", pipeline, "--fast-math"])
+            for activation in ACTIVATIONS:
+                config = make_config(args, activation)
+                self.assertEqual(config.block_scaled.pipeline, pipeline)
+                self.assertTrue(config.block_scaled.fast_math)
